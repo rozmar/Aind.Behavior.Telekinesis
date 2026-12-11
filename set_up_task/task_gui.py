@@ -3384,6 +3384,10 @@ class RigTab(ttk.Frame):
 THERMAL_SETTINGS_PATH = LOCAL_DIR / "thermal_settings.json"
 _THERMAL_WARMUP_S = 15 * 60
 _THERMAL_ZOOM = 2
+# Bonsai's "end experiment" stops the workflow but leaves the editor open, so the
+# recording stops this long after one of these events instead of on process exit.
+_THERMAL_END_EVENTS = ("EndExperiment", "EndSessionTime")
+_THERMAL_END_DELAY_S = 3.0
 _INFERNO_LUT = (matplotlib.colormaps["inferno"](np.linspace(0, 1, 256))[:, :3] * 255).astype(np.uint8)
 
 
@@ -3431,6 +3435,7 @@ class ThermalTab(ttk.Frame):
         self._last_temp: np.ndarray | None = None
         self._photo = None
         self._mouse_xy: tuple | None = None
+        self._stop_at: float | None = None   # host_clock() time of a pending auto-stop
         self._build_ui()
         self.after(100, self._tick)
 
@@ -3643,6 +3648,7 @@ class ThermalTab(ttk.Frame):
             messagebox.showerror("Thermal Recording", f"Could not start recording:\n{exc}", parent=self)
             return
         self._capture.recorder = self._recorder
+        self._stop_at = None
         host, port, topic = _zmq_endpoint_from_rig()
         self._subscriber = ZmqSubscriberThread(host, port, topic, self._zmq_queue,
                                                listener=self._recorder.on_event)
@@ -3694,6 +3700,14 @@ class ThermalTab(ttk.Frame):
                 self._zmq_status = f"error: {payload}"
             elif not name.startswith("__"):
                 self._zmq_status = f"last event: {name}"
+                if name in _THERMAL_END_EVENTS and self._recorder is not None and self._stop_at is None:
+                    self._stop_at = host_clock() + _THERMAL_END_DELAY_S
+                    sys.stderr.write(f"[Thermal] {name} received — stopping in {_THERMAL_END_DELAY_S:g} s\n")
+
+        if self._stop_at is not None and host_clock() >= self._stop_at:
+            self._stop_at = None
+            if self._recorder is not None:
+                self._stop_recording()
 
         # Stop when Bonsai exits
         if (self._recorder is not None and self._bonsai_proc is not None
