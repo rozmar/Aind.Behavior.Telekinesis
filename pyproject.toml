@@ -33,6 +33,13 @@ data = ["contraqctor>=0.6.0, <0.7.0", "numpy", "pillow"]
 
 launcher = ["aind-clabe[aind-services]>=0.13.4, <0.14"]
 
+gui = [
+    "numpy>=2.4.6",
+    "opencv-python>=5.0.0.93",
+    "pillow>=12.3.0",
+    "pyzmq>=27.3.0",
+]
+
 [dependency-groups]
 
 dev = [

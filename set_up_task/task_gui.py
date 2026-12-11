@@ -4,6 +4,7 @@ Telekinesis Task GUI
 
 Tab 1 – Task Configuration: mouse profile selector, task parameters, 2D LUT editor, config generation, task launch.
 Tab 2 – Live Monitor: ZMQ subscriber, trial performance plot (time-to-reward vs trial), stats, event log.
+Thermal Camera tab: TC001 preview and lossless recording, synced to Bonsai events (see thermal_camera.py).
 
 Requirements (all already in the project venv):
     matplotlib, numpy, Pillow, pyzmq
@@ -34,7 +35,10 @@ import matplotlib.ticker as ticker
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
-from PIL import Image
+from PIL import Image, ImageTk
+
+import thermal_camera
+from thermal_camera import host_clock
 
 # Position-control LUT must never be 0 or negative — it's sampled directly as a
 # lickport position, and 0/negative would sit at or past "close" in a way that's
@@ -581,8 +585,11 @@ class ZmqSubscriberThread(threading.Thread):
     into a queue for the main tkinter thread to process."""
 
     def __init__(self, host: str, port: int, topic: str, event_queue: queue.Queue,
-                 debug: bool = False):
+                 debug: bool = False, listener=None):
         super().__init__(daemon=True)
+        # Optional listener(name, harp_ts, payload, host_time_received), called on
+        # this thread as soon as a message is parsed (used for camera sync).
+        self.listener    = listener
         self.host        = host
         self.port        = port
         self.topic       = topic
@@ -615,6 +622,7 @@ class ZmqSubscriberThread(threading.Thread):
         while not self._stop.is_set():
             try:
                 frames = sock.recv_multipart()
+                self._recv_t = host_clock()
                 if self.debug:
                     # Emit the raw frame bytes so the user can see exactly what arrived
                     raw = f"{len(frames)} frame(s): " + " | ".join(
@@ -657,6 +665,9 @@ class ZmqSubscriberThread(threading.Thread):
             ts      = float(ts_raw) if ts_raw is not None else time.time()
             payload = body.get("data")
             self.event_queue.put((event_name, ts, payload))
+            if self.listener is not None:
+                self.listener(event_name, float(ts_raw) if ts_raw is not None else None,
+                              payload, self._recv_t)
         except Exception as exc:
             self.event_queue.put(("__parse_err__", time.time(), str(exc)))
 
@@ -956,6 +967,8 @@ class BackupTab(ttk.Frame):
 class ConfigTab(ttk.Frame):
     def __init__(self, parent):
         super().__init__(parent)
+        # Called as on_task_started(session_folder, bonsai_process) after launch
+        self.on_task_started = None
         self._profiles: dict         = load_mouse_profiles()
         self._presets: dict          = load_presets()
         self._params: dict           = deepcopy(DEFAULT_PARAMS)
@@ -2567,7 +2580,7 @@ class ConfigTab(ttk.Frame):
 
     def _on_start_task(self):
         try:
-            self._generate_config()
+            session_folder = self._generate_config()
         except Exception as exc:
             messagebox.showerror("Config Error", str(exc), parent=self)
             return
@@ -2617,6 +2630,9 @@ class ConfigTab(ttk.Frame):
 
         threading.Thread(target=_stream_bonsai, args=(proc,),
                          daemon=True, name="bonsai-log").start()
+
+        if self.on_task_started is not None:
+            self.on_task_started(Path(session_folder), proc)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -3362,6 +3378,408 @@ class RigTab(ttk.Frame):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Thermal camera
+# ═══════════════════════════════════════════════════════════════════════════════
+
+THERMAL_SETTINGS_PATH = LOCAL_DIR / "thermal_settings.json"
+_THERMAL_WARMUP_S = 15 * 60
+_THERMAL_ZOOM = 2
+_INFERNO_LUT = (matplotlib.colormaps["inferno"](np.linspace(0, 1, 256))[:, :3] * 255).astype(np.uint8)
+
+
+def load_thermal_settings() -> dict:
+    s = deepcopy(thermal_camera.DEFAULT_SETTINGS)
+    if THERMAL_SETTINGS_PATH.exists():
+        try:
+            s.update(json.loads(THERMAL_SETTINGS_PATH.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return s
+
+
+def _read_rig_json() -> dict:
+    try:
+        return json.loads((LOCAL_DIR / "AindBehaviorTelekinesisRig.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _zmq_endpoint_from_rig() -> tuple[str, int, str]:
+    """(host, port, topic) of the Bonsai ZMQ publisher, from the rig JSON."""
+    zp = _read_rig_json().get("zmq_publisher") or {}
+    conn = zp.get("connection_string", DEFAULT_RIG["zmq_connection"])
+    topic = zp.get("topic", DEFAULT_RIG["zmq_topic"])
+    addr = conn.lstrip("@>").split("://", 1)[-1]
+    host, _, port = addr.rpartition(":")
+    host = "localhost" if host in ("", "*", "0.0.0.0") else host
+    return host, int(port or 5556), topic
+
+
+class ThermalTab(ttk.Frame):
+    """Thermal camera preview and recording, synchronised to Bonsai via ZMQ events."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._settings = load_thermal_settings()
+        self._capture: thermal_camera.CaptureThread | None = None
+        self._recorder: thermal_camera.Recorder | None = None
+        self._subscriber: ZmqSubscriberThread | None = None
+        self._zmq_queue: queue.Queue = queue.Queue()
+        self._zmq_status = "—"
+        self._bonsai_proc = None
+        self._session_folder: Path | None = None
+        self._last_temp: np.ndarray | None = None
+        self._photo = None
+        self._mouse_xy: tuple | None = None
+        self._build_ui()
+        self.after(100, self._tick)
+
+    # ── UI ─────────────────────────────────────────────────────────────────────
+
+    def _build_ui(self):
+        left = ttk.Frame(self)
+        left.pack(side="left", fill="y", padx=6, pady=6)
+
+        # Camera
+        cam = ttk.LabelFrame(left, text="Camera")
+        cam.pack(fill="x", pady=(0, 6))
+        row = ttk.Frame(cam); row.pack(fill="x", padx=4, pady=4)
+        ttk.Label(row, text="Device index:").pack(side="left")
+        self._dev_var = tk.StringVar(value=str(self._settings["device_index"]))
+        self._dev_entry = ttk.Spinbox(row, from_=0, to=9, width=4, textvariable=self._dev_var)
+        self._dev_entry.pack(side="left", padx=4)
+        self._cam_btn = ttk.Button(row, text="Start Camera", command=self._toggle_camera)
+        self._cam_btn.pack(side="left", padx=4)
+        self._cam_status = ttk.Label(cam, text="●  Stopped", foreground="gray")
+        self._cam_status.pack(anchor="w", padx=6)
+        self._cam_info = ttk.Label(cam, text="", font=("TkDefaultFont", 8))
+        self._cam_info.pack(anchor="w", padx=6, pady=(0, 4))
+
+        # Recording
+        rec = ttk.LabelFrame(left, text="Recording")
+        rec.pack(fill="x", pady=(0, 6))
+        grid = ttk.Frame(rec); grid.pack(fill="x", padx=4, pady=4)
+        self._fps_var = tk.StringVar(value=f"{self._settings['frame_rate']:g}")
+        self._every_var = tk.StringVar(value=str(self._settings["new_file_every_n_trials"]))
+        self._settings_widgets = []
+        for r, (label, var, hint) in enumerate([
+            ("Frame rate (fps):", self._fps_var, f"≤ {thermal_camera.SENSOR_FPS:g} (sensor rate)"),
+            ("New file every N trials:", self._every_var, "0 = one file"),
+        ]):
+            ttk.Label(grid, text=label).grid(row=r, column=0, sticky="w")
+            e = ttk.Entry(grid, textvariable=var, width=7)
+            e.grid(row=r, column=1, padx=4, pady=1)
+            ttk.Label(grid, text=hint, foreground="gray").grid(row=r, column=2, sticky="w")
+            self._settings_widgets.append(e)
+        self._auto_var = tk.BooleanVar(value=bool(self._settings["record_with_task"]))
+        cb = ttk.Checkbutton(rec, text="Record automatically when the task starts",
+                             variable=self._auto_var, command=self._save_settings)
+        cb.pack(anchor="w", padx=4)
+        self._rec_btn = ttk.Button(rec, text="Start Recording", command=self._toggle_recording)
+        self._rec_btn.pack(anchor="w", padx=4, pady=4)
+        self._rec_status = ttk.Label(rec, text="●  Not recording", foreground="gray")
+        self._rec_status.pack(anchor="w", padx=6)
+        self._rec_info = ttk.Label(rec, text="", font=("Consolas", 8), justify="left")
+        self._rec_info.pack(anchor="w", padx=6, pady=(0, 4))
+
+        # Calibration
+        cal = ttk.LabelFrame(left, text="Calibration  (°C = raw × scale + offset)")
+        cal.pack(fill="x", pady=(0, 6))
+        g2 = ttk.Frame(cal); g2.pack(fill="x", padx=4, pady=4)
+        self._scale_var = tk.StringVar(value=repr(float(self._settings["raw_scale"])))
+        self._offset_var = tk.StringVar(value=repr(float(self._settings["raw_offset"])))
+        for r, (label, var) in enumerate([("Scale (°C/count):", self._scale_var),
+                                          ("Offset (°C):", self._offset_var)]):
+            ttk.Label(g2, text=label).grid(row=r, column=0, sticky="w")
+            e = ttk.Entry(g2, textvariable=var, width=12)
+            e.grid(row=r, column=1, padx=4, pady=1)
+            self._settings_widgets.append(e)
+        ttk.Label(cal, text="Raw counts are always saved; this only sets the\n"
+                            "°C shown here and noted in recording.json.",
+                  foreground="gray", font=("TkDefaultFont", 8)).pack(anchor="w", padx=6)
+        ttk.Button(cal, text="Save Settings", command=self._on_save_settings).pack(
+            anchor="w", padx=4, pady=4)
+
+        # Display range
+        disp = ttk.LabelFrame(left, text="Preview colour range")
+        disp.pack(fill="x")
+        g3 = ttk.Frame(disp); g3.pack(fill="x", padx=4, pady=4)
+        self._range_auto = tk.BooleanVar(value=True)
+        ttk.Checkbutton(g3, text="Auto", variable=self._range_auto).grid(row=0, column=0, sticky="w")
+        self._lo_var = tk.StringVar(value="20")
+        self._hi_var = tk.StringVar(value="38")
+        ttk.Label(g3, text="Min °C").grid(row=0, column=1, padx=(8, 2))
+        ttk.Entry(g3, textvariable=self._lo_var, width=6).grid(row=0, column=2)
+        ttk.Label(g3, text="Max °C").grid(row=0, column=3, padx=(8, 2))
+        ttk.Entry(g3, textvariable=self._hi_var, width=6).grid(row=0, column=4)
+
+        # Preview
+        right = ttk.LabelFrame(self, text="Thermal preview")
+        right.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        self._img_lbl = tk.Label(right, bg="black",
+                                 width=thermal_camera.SENSOR_SHAPE[1] * _THERMAL_ZOOM,
+                                 height=thermal_camera.SENSOR_SHAPE[0] * _THERMAL_ZOOM)
+        self._img_lbl.pack(anchor="nw", padx=6, pady=6)
+        self._img_lbl.bind("<Motion>", lambda e: setattr(self, "_mouse_xy", (e.x, e.y)))
+        self._img_lbl.bind("<Leave>", lambda e: setattr(self, "_mouse_xy", None))
+        self._temp_lbl = ttk.Label(right, text="", font=("Consolas", 10))
+        self._temp_lbl.pack(anchor="w", padx=6)
+        self._hover_lbl = ttk.Label(right, text="", font=("Consolas", 10, "bold"))
+        self._hover_lbl.pack(anchor="w", padx=6)
+
+    # ── Settings ───────────────────────────────────────────────────────────────
+
+    def _read_settings(self) -> dict:
+        """Settings from the widgets; raises ValueError with a readable message."""
+        s = dict(self._settings)
+        try:
+            s["device_index"] = int(self._dev_var.get())
+            s["frame_rate"] = float(self._fps_var.get())
+            s["new_file_every_n_trials"] = int(self._every_var.get())
+            s["raw_scale"] = float(self._scale_var.get())
+            s["raw_offset"] = float(self._offset_var.get())
+        except ValueError:
+            raise ValueError("Thermal settings: device index and N trials must be integers; "
+                             "frame rate, scale and offset must be numbers.")
+        if not 0 < s["frame_rate"] <= thermal_camera.SENSOR_FPS:
+            raise ValueError(f"Frame rate must be between 0 and {thermal_camera.SENSOR_FPS:g} fps "
+                             "(the camera runs at a fixed 25 fps).")
+        if s["new_file_every_n_trials"] < 0:
+            raise ValueError("N trials must be 0 or more.")
+        s["record_with_task"] = bool(self._auto_var.get())
+        return s
+
+    def _save_settings(self):
+        try:
+            self._settings = self._read_settings()
+        except ValueError:
+            self._settings["record_with_task"] = bool(self._auto_var.get())
+        THERMAL_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        THERMAL_SETTINGS_PATH.write_text(json.dumps(self._settings, indent=2), encoding="utf-8")
+
+    def _on_save_settings(self):
+        try:
+            self._read_settings()
+        except ValueError as exc:
+            messagebox.showerror("Thermal Settings", str(exc), parent=self)
+            return
+        self._save_settings()
+
+    # ── Camera ─────────────────────────────────────────────────────────────────
+
+    def _camera_running(self) -> bool:
+        return self._capture is not None and self._capture.is_alive()
+
+    def _start_camera(self) -> bool:
+        if self._camera_running():
+            return True
+        try:
+            idx = int(self._dev_var.get())
+        except ValueError:
+            messagebox.showerror("Thermal Camera", "Device index must be an integer.", parent=self)
+            return False
+        self._capture = thermal_camera.CaptureThread(idx)
+        self._capture.start()
+        return True
+
+    def _stop_camera(self):
+        if self._recorder is not None:
+            self._stop_recording()
+        if self._capture is not None:
+            self._capture.stop()
+            self._capture.join(timeout=3)
+            self._capture = None
+
+    def _toggle_camera(self):
+        if self._camera_running():
+            self._stop_camera()
+        else:
+            self._start_camera()
+
+    # ── Recording ──────────────────────────────────────────────────────────────
+
+    def on_task_started(self, session_folder: Path, proc):
+        """Called by the Task Configuration tab right after Bonsai is launched."""
+        self._session_folder = Path(session_folder)
+        self._bonsai_proc = proc
+        if not self._auto_var.get():
+            return
+        if self._recorder is not None:
+            self._stop_recording()
+        self._start_recording(self._session_folder)
+
+    def _toggle_recording(self):
+        if self._recorder is not None:
+            self._stop_recording()
+            return
+        if self._bonsai_proc is not None and self._bonsai_proc.poll() is None and self._session_folder:
+            folder = self._session_folder
+        else:
+            data_dir = Path(_read_rig_json().get("data_directory", DEFAULT_RIG["data_directory"]))
+            folder = data_dir / f"thermal_{datetime.datetime.now():%Y-%m-%dT%H%M%S}"
+        self._start_recording(folder)
+
+    def _start_recording(self, session_folder: Path):
+        try:
+            settings = self._read_settings()
+        except ValueError as exc:
+            messagebox.showerror("Thermal Recording", str(exc), parent=self)
+            return
+        self._settings = settings
+        self._save_settings()
+        if not self._start_camera():
+            return
+        base = session_folder / "behavior-videos"
+        folder, n = base / "ThermalCamera", 1
+        while folder.exists() and any(folder.iterdir()):
+            n += 1
+            folder = base / f"ThermalCamera_{n}"
+        try:
+            self._recorder = thermal_camera.Recorder(
+                folder, settings, session_folder=session_folder,
+                camera_uptime_s=self._capture.uptime())
+        except Exception as exc:
+            self._recorder = None
+            messagebox.showerror("Thermal Recording", f"Could not start recording:\n{exc}", parent=self)
+            return
+        self._capture.recorder = self._recorder
+        host, port, topic = _zmq_endpoint_from_rig()
+        self._subscriber = ZmqSubscriberThread(host, port, topic, self._zmq_queue,
+                                               listener=self._recorder.on_event)
+        self._subscriber.start()
+        self._zmq_status = f"connecting to {host}:{port} ({topic})"
+        for w in self._settings_widgets + [self._dev_entry]:
+            w.config(state="disabled")
+        self._rec_btn.config(text="Stop Recording")
+        sys.stderr.write(f"[Thermal] recording to {folder}\n")
+
+    def _stop_recording(self):
+        rec, self._recorder = self._recorder, None
+        if self._capture is not None:
+            self._capture.recorder = None
+        if self._subscriber is not None:
+            self._subscriber.stop()
+            self._subscriber = None
+        if rec is not None:
+            rec.close()
+            msg = f"[Thermal] stopped: {rec.frames_written} frames, {rec.events_logged} events → {rec.folder}\n"
+            if rec.error:
+                msg += f"[Thermal] ERROR during recording: {rec.error}\n"
+            sys.stderr.write(msg)
+        for w in self._settings_widgets + [self._dev_entry]:
+            w.config(state="normal")
+        self._rec_btn.config(text="Start Recording")
+
+    def shutdown(self):
+        self._stop_camera()
+
+    # ── Periodic update ────────────────────────────────────────────────────────
+
+    def _tick(self):
+        try:
+            self._update()
+        finally:
+            self.after(100, self._tick)
+
+    def _update(self):
+        # Drain the ZMQ queue (the recorder already got the events via the listener)
+        while True:
+            try:
+                name, _, payload = self._zmq_queue.get_nowait()
+            except queue.Empty:
+                break
+            if name == "__connected__":
+                self._zmq_status = "connected (waiting for events)"
+            elif name == "__error__":
+                self._zmq_status = f"error: {payload}"
+            elif not name.startswith("__"):
+                self._zmq_status = f"last event: {name}"
+
+        # Stop when Bonsai exits
+        if (self._recorder is not None and self._bonsai_proc is not None
+                and self._bonsai_proc.poll() is not None
+                and self._recorder.folder.parent.parent == self._session_folder):
+            sys.stderr.write("[Thermal] Bonsai exited — stopping thermal recording\n")
+            self._bonsai_proc = None
+            self._stop_recording()
+
+        cap = self._capture
+        if cap is None:
+            self._cam_status.config(text="●  Stopped", foreground="gray")
+            self._cam_btn.config(text="Start Camera")
+            self._cam_info.config(text="")
+        else:
+            self._cam_btn.config(text="Stop Camera" if cap.is_alive() else "Start Camera")
+            if cap.status == "error":
+                self._cam_status.config(text=f"●  Error: {cap.error}", foreground="#c62828",
+                                        wraplength=330)
+                if self._recorder is not None:
+                    self._stop_recording()
+            elif cap.status == "opening":
+                self._cam_status.config(text="●  Opening…", foreground="orange")
+            elif cap.status == "running":
+                self._cam_status.config(text="●  Running", foreground="#2e7d32")
+            up = cap.uptime() or 0
+            fps = cap.measured_fps()
+            warm = "" if up >= _THERMAL_WARMUP_S else \
+                f"   warming up ({(_THERMAL_WARMUP_S - up) / 60:.0f} min left)"
+            self._cam_info.config(
+                text=f"{'—' if fps is None else f'{fps:.1f}'} fps   up {up / 60:.1f} min   "
+                     f"gaps {cap.gaps}{warm}",
+                foreground="#e65100" if warm else "black")
+
+        rec = self._recorder
+        if rec is None:
+            self._rec_status.config(text="●  Not recording", foreground="gray")
+            self._rec_info.config(text="")
+        else:
+            self._rec_status.config(
+                text="●  Recording" + (f"  —  ERROR: {rec.error}" if rec.error else ""),
+                foreground="#c62828", wraplength=330)
+            off = rec.harp_offset()
+            elapsed = host_clock() - rec.started_at
+            self._rec_info.config(text=(
+                f"folder  {rec.folder}\n"
+                f"file    {rec.current_file}\n"
+                f"frames  {rec.frames_written}  ({elapsed / 60:.1f} min)   frozen {rec.duplicates}\n"
+                f"trial   {rec._trial if rec._trial is not None else '—'}   events {rec.events_logged}\n"
+                f"harp    {'no events yet' if off is None else f'offset {off:+.3f} s'}\n"
+                f"zmq     {self._zmq_status}"))
+
+        latest = cap.latest() if cap is not None else None
+        if latest is not None:
+            self._draw(latest[0])
+
+    def _draw(self, frame: np.ndarray):
+        try:
+            scale = float(self._scale_var.get())
+            offset = float(self._offset_var.get())
+        except ValueError:
+            scale, offset = self._settings["raw_scale"], self._settings["raw_offset"]
+        temp = thermal_camera.raw_to_celsius(thermal_camera.thermal_raw(frame), scale, offset)
+        self._last_temp = temp
+        lo, hi = float(temp.min()), float(temp.max())
+        if not self._range_auto.get():
+            try:
+                lo, hi = float(self._lo_var.get()), float(self._hi_var.get())
+            except ValueError:
+                pass
+        norm = np.clip((temp - lo) / max(hi - lo, 1e-6) * 255, 0, 255).astype(np.uint8)
+        img = Image.fromarray(_INFERNO_LUT[norm]).resize(
+            (temp.shape[1] * _THERMAL_ZOOM, temp.shape[0] * _THERMAL_ZOOM), Image.NEAREST)
+        self._photo = ImageTk.PhotoImage(img)
+        self._img_lbl.config(image=self._photo, width=img.width, height=img.height)
+        self._temp_lbl.config(text=f"min {temp.min():5.1f} °C   max {temp.max():5.1f} °C   "
+                                   f"median {np.median(temp):5.1f} °C   (colour {lo:.1f}–{hi:.1f})")
+        if self._mouse_xy is not None:
+            x, y = (v // _THERMAL_ZOOM for v in self._mouse_xy)
+            if 0 <= y < temp.shape[0] and 0 <= x < temp.shape[1]:
+                self._hover_lbl.config(text=f"cursor ({x:3d},{y:3d})  {temp[y, x]:5.1f} °C")
+                return
+        self._hover_lbl.config(text="")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Log tab
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -3449,12 +3867,16 @@ class App(tk.Tk):
         self._monitor_tab = MonitorTab(nb)
         self._rig_tab     = RigTab(nb)
         self._backup_tab  = BackupTab(nb)
+        self._thermal_tab = ThermalTab(nb)
         self._log_tab     = LogTab(nb)
         nb.add(self._config_tab,  text="   Task Configuration   ")
         nb.add(self._monitor_tab, text="   Live Monitor   ")
         nb.add(self._rig_tab,     text="   Rig Config   ")
+        nb.add(self._thermal_tab, text="   Thermal Camera   ")
         nb.add(self._backup_tab,  text="   Backup   ")
         nb.add(self._log_tab,     text=LogTab._LABEL_NORMAL)
+
+        self._config_tab.on_task_started = self._thermal_tab.on_task_started
 
         _install_crash_handlers(self, self._log_tab)
 
@@ -3466,6 +3888,7 @@ class App(tk.Tk):
         if sub and sub.is_alive():
             sub.stop()
         self._backup_tab.stop_daemon()
+        self._thermal_tab.shutdown()
         self.destroy()
 
 
