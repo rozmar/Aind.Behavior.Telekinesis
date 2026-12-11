@@ -42,8 +42,8 @@ from PIL import Image
 _POS_MIN = 1e-3
 
 # Colormap for instantaneous (position) mode: viridis across (0, 1], with the very
-# top of the range (value == 1, "close position / rewarded") always shown in red,
-# so the reward position is easy to spot on the LUT image regardless of scale.
+# top of the range (value == 1, "close position / threshold met") always shown in
+# red, so the threshold is easy to spot on the LUT image regardless of scale.
 _pos_colors = matplotlib.colormaps["viridis"](np.linspace(0, 1, 256))
 _pos_colors[-1] = mcolors.to_rgba("#d32f2f")
 _POS_CMAP = mcolors.ListedColormap(_pos_colors)
@@ -119,6 +119,16 @@ MICE_DIR.mkdir(parents=True, exist_ok=True)
 PRESETS_DIR  = LOCAL_DIR / "presets"
 PRESETS_DIR.mkdir(parents=True, exist_ok=True)
 
+# The force feedback drives the spout from far_position up to the close position,
+# which sits this far short of reward_position. Only once the threshold is met does
+# the spout move the last step to reward_position (the manipulator reference), so
+# the animal cannot reach the spout before it has earned the reward.
+CLOSE_OFFSET_MM = 2.0
+
+
+def close_position_of(p: dict) -> float:
+    return float(p.get("reward_position") or 0.0) - CLOSE_OFFSET_MM
+
 # ── Default mouse profile ──────────────────────────────────────────────────────
 DEFAULT_PARAMS: dict = {
     "trial_length":          1000.0,
@@ -127,7 +137,7 @@ DEFAULT_PARAMS: dict = {
     "reward_size":           1.0,
     "reward_delay":          0.1,
     "far_position":          5.0,
-    "close_position":        14.5,
+    "reward_position":       14.5,
     "mouse_motor_hard_limit": 15.0,
     "quiescence_duration":    0.5,
     "quiescence_threshold":   1.0,
@@ -518,12 +528,23 @@ def load_lc_calibration(rig_name: str) -> "dict | None":
 
 # ── Profile I/O ────────────────────────────────────────────────────────────────
 
+def _migrate_close_to_reward(d: dict) -> dict:
+    """Older profiles/presets stored the spout end position as 'close_position'.
+    That value is now the reward position (close is derived from it), so rename
+    the key in the profile and in each of its blocks."""
+    for target in [d, *(d.get("blocks") or [])]:
+        if isinstance(target, dict) and "close_position" in target:
+            target.setdefault("reward_position", target["close_position"])
+            del target["close_position"]
+    return d
+
+
 def load_mouse_profiles() -> dict:
     profiles = {}
     for f in sorted(MICE_DIR.glob("*.json")):
         try:
             with open(f) as fp:
-                profiles[f.stem] = json.load(fp)
+                profiles[f.stem] = _migrate_close_to_reward(json.load(fp))
         except Exception:
             pass
     return profiles
@@ -542,7 +563,7 @@ def load_presets() -> dict:
     for f in sorted(PRESETS_DIR.glob("*.json")):
         try:
             with open(f) as fp:
-                presets[f.stem] = json.load(fp)
+                presets[f.stem] = _migrate_close_to_reward(json.load(fp))
         except Exception:
             pass
     return presets
@@ -1031,7 +1052,7 @@ class ConfigTab(ttk.Frame):
             ("reward_size",           "Reward (µL)",            1.0,  0.1,     20,   0.1),
             ("reward_delay",          "Reward Delay (s)",       0.1,  0.0,      5,  0.05),
             ("far_position",          "Far Position (mm)",      5.0,  0,       30,   0.5),
-            ("close_position",        "Close Position (mm)",   14.5,  0,       30,   0.5),
+            ("reward_position",       "Reward Position (mm)",  14.5,  0,       30,   0.5),
             ("mouse_motor_hard_limit","Motor Limit (mm)",      15.0,  0,       30,   0.5),
             ("x_position",           "X Position (mm)",         0.0, -100,    100,   0.5),
             ("z_position",           "Z Position (mm)",         0.0, -100,    100,   0.5),
@@ -1040,10 +1061,27 @@ class ConfigTab(ttk.Frame):
         ]:
             var = self._add_spinrow(pg, label, default, lo, hi, step)
             var.trace_add("write", self._on_task_param_changed)
-            if key in ("far_position", "close_position"):
+            if key in ("far_position", "reward_position"):
                 # Travel distance feeds the LUT speed guide
                 var.trace_add("write", lambda *_: self._schedule_lut_update())
             self._param_vars[key] = var
+            if key == "reward_position":
+                close_row = ttk.Frame(pg)
+                close_row.pack(fill="x", pady=1, padx=4)
+                ttk.Label(close_row, text="Close Position (mm):", width=20,
+                          anchor="e").pack(side="left")
+                close_txt = tk.StringVar()
+                ttk.Label(close_row, textvariable=close_txt,
+                          foreground="gray").pack(side="left", padx=(4, 0))
+
+                def _refresh_close(*_, v=var, out=close_txt):
+                    try:
+                        out.set(f"{float(v.get()) - CLOSE_OFFSET_MM:g}  "
+                                f"(reward − {CLOSE_OFFSET_MM:g})")
+                    except (tk.TclError, ValueError):
+                        out.set("—")
+                var.trace_add("write", _refresh_close)
+                _refresh_close()
 
         # is_operant
         iop_row = ttk.Frame(pg)
@@ -1414,12 +1452,12 @@ class ConfigTab(ttk.Frame):
     }
 
     # Keys saved per-block in presets — excludes mouse-specific physical params
-    # (far_position, close_position, reward_size, trial_length)
+    # (far_position, reward_position, reward_size, trial_length)
     _PRESET_BLOCK_KEYS = _LUT_PRESET_KEYS | {"trial_number"}
 
     _BLOCK_KEYS = {
         "trial_number", "trial_length", "action_duration", "lick_response_time",
-        "inter_trial_interval", "reward_size", "reward_delay", "far_position", "close_position",
+        "inter_trial_interval", "reward_size", "reward_delay", "far_position", "reward_position",
         "quiescence_duration", "quiescence_threshold",
         "is_operant", "instantaneous_mode", "motor_feedback",
         "lut_offset", "lut_scale", "lut_max_pullback",
@@ -2086,7 +2124,7 @@ class ConfigTab(ttk.Frame):
     def _update_speed_guide(self, p: dict, display) -> None:
         """Describe the speed map in plain terms: what counts as slow/fast for this
         travel distance and motor, and what the map does at rest and at full push."""
-        travel = float(p.get("close_position") or 0.0) - float(p.get("far_position") or 0.0)
+        travel = close_position_of(p) - float(p.get("far_position") or 0.0)
         self._lut_travel = travel
         try:
             with open(LOCAL_DIR / "AindBehaviorTelekinesisRig.json", encoding="utf-8") as f:
@@ -2179,7 +2217,7 @@ class ConfigTab(ttk.Frame):
         ("reward_size",          "Reward (µL)"),
         ("reward_delay",         "Reward delay (s)"),
         ("far_position",         "Far pos (mm)"),
-        ("close_position",       "Close pos (mm)"),
+        ("reward_position",      "Reward pos (mm)"),
         ("quiescence_duration",  "Quiescence dur (s)"),
         ("quiescence_threshold", "Quiescence thr"),
         ("is_operant",           "Operant"),
@@ -2370,7 +2408,7 @@ class ConfigTab(ttk.Frame):
         # 4. Patch per-mouse camera settings into all cameras in rig JSON
         rig_path = LOCAL_DIR / "AindBehaviorTelekinesisRig.json"
         data_directory = "C:\\Data"
-        # Block 0 drives initial motor position (spout starts at close_pos)
+        # Block 0 drives initial motor position (spout starts at reward_pos)
         block0 = {**p, **self._blocks[0]}
         if not rig_path.exists():
             with open(rig_path, "w", encoding="utf-8") as f:
@@ -2397,12 +2435,12 @@ class ConfigTab(ttk.Frame):
             for ax in ax_cfg:
                 if ax.get("axis") == 2:
                     ax["max_limit"] = float(p.get("mouse_motor_hard_limit", 15.0))
-            # y1 = close_pos from block 0; y2 = 0.0 (axis not configured — non-zero triggers error)
+            # y1 = reward_pos from block 0 (manipulator reference); y2 = 0.0 (axis not configured — non-zero triggers error)
             manip_cal = rig_json.get("manipulator", {}).get("calibration", {})
             if "initial_position" in manip_cal:
                 manip_cal["initial_position"]["x"]  = float(p.get("x_position", 0.0))
                 manip_cal["initial_position"]["z"]  = float(p.get("z_position", 0.0))
-                manip_cal["initial_position"]["y1"] = float(block0.get("close_position", 14.5))
+                manip_cal["initial_position"]["y1"] = float(block0.get("reward_position", 14.5))
                 manip_cal["initial_position"]["y2"] = 0.0
             with open(rig_path, "w", encoding="utf-8") as f:
                 json.dump(rig_json, f, indent=2)
@@ -2427,19 +2465,27 @@ class ConfigTab(ttk.Frame):
 
         for i, block_dict in enumerate(blocks):
             bp        = {**mouse_p, **block_dict}
-            far_pos   = bp["far_position"]
-            close_pos = bp["close_position"]
+            far_pos    = float(bp["far_position"])
+            reward_pos = float(bp["reward_position"])
+            close_pos  = close_position_of(bp)
+            if close_pos <= far_pos:
+                raise ValueError(
+                    f"Block {i + 1}: reward position ({reward_pos:g} mm) − {CLOSE_OFFSET_MM:g} mm "
+                    f"= close position ({close_pos:g} mm) must be beyond far position ({far_pos:g} mm)."
+                )
             lut_ref   = f"gaussian_2d_block{i}"
             lut_path  = str(LOCAL_DIR / f"2d_gaussian_block{i}.tiff")
 
-            # TIFF is float32 [0, 512]; converter_lut_input matches this range.
-            # output[0]=far-close → motor at far_pos (retracted) at pixel 0,
-            # output[1]=0        → motor at close_pos (extended)  at pixel 512.
+            # Offsets are relative to the manipulator reference (= reward_pos).
+            # Normalised progress 0 → far-reward   (spout at far_pos, retracted),
+            # Normalised progress 1 → close-reward (spout at close_pos, still
+            # CLOSE_OFFSET_MM short of the mouth). On success Bonsai's
+            # EnsureSpoutAtReference moves the spout the rest of the way to reward_pos.
             _, _, lut_max = lut_ranges[i]
             feedback = (
                 tl.ManipulatorFeedback(
                     converter_lut_input=[0, 1],
-                    converter_lut_output=[far_pos - close_pos, 0],
+                    converter_lut_output=[far_pos - reward_pos, close_pos - reward_pos],
                 )
                 if bp.get("motor_feedback", True)
                 else None
@@ -2449,7 +2495,7 @@ class ConfigTab(ttk.Frame):
             if instantaneous:
                 # Instantaneous mode samples the LUT directly as a position (not a
                 # speed to integrate). The LUT is authored so that a display value
-                # of 1 marks "close position, rewarded" — after save_lut_image's
+                # of 1 marks "close position, threshold met" — after save_lut_image's
                 # normalisation that display value lands at pixel 512 / lut_max.
                 upper_threshold = 512 / lut_max
             else:
@@ -2509,7 +2555,7 @@ class ConfigTab(ttk.Frame):
                 operation_control=tl.OperationControl(
                     action_luts=action_luts,
                     spout=tl.SpoutOperationControl(
-                        default_retraction_offset=b0["far_position"] - b0["close_position"],
+                        default_retraction_offset=b0["far_position"] - b0["reward_position"],
                         enabled=True,
                     ),
                 ),
