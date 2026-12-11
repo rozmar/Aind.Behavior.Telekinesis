@@ -3517,8 +3517,8 @@ class ThermalTab(ttk.Frame):
         right = ttk.LabelFrame(self, text="Thermal preview")
         right.pack(side="left", fill="both", expand=True, padx=6, pady=6)
         self._img_lbl = tk.Label(right, bg="black",
-                                 width=thermal_camera.SENSOR_SHAPE[1] * _THERMAL_ZOOM,
-                                 height=thermal_camera.SENSOR_SHAPE[0] * _THERMAL_ZOOM)
+                                 width=thermal_camera.SENSOR_SHAPE[0] * _THERMAL_ZOOM,
+                                 height=thermal_camera.SENSOR_SHAPE[1] * _THERMAL_ZOOM)
         self._img_lbl.pack(anchor="nw", padx=6, pady=6)
         self._img_lbl.bind("<Motion>", lambda e: setattr(self, "_mouse_xy", (e.x, e.y)))
         self._img_lbl.bind("<Leave>", lambda e: setattr(self, "_mouse_xy", None))
@@ -3757,6 +3757,8 @@ class ThermalTab(ttk.Frame):
         except ValueError:
             scale, offset = self._settings["raw_scale"], self._settings["raw_offset"]
         temp = thermal_camera.raw_to_celsius(thermal_camera.thermal_raw(frame), scale, offset)
+        # Preview only: rotate 90° clockwise (recordings keep the sensor orientation)
+        temp = np.rot90(temp, k=-1)
         self._last_temp = temp
         lo, hi = float(temp.min()), float(temp.max())
         if not self._range_auto.get():
