@@ -27,6 +27,20 @@ _NDNF_GUI_CONFIG = Path(r"C:\Scripts\NDNF-pipeline\GUIs\gui_config.json")
 _FALLBACK_CONFIGS = [Path(r"C:\Secrets\dj_local_conf.json")]
 
 LAST_WINDOW_S = 3.0   # "last seconds before reward" window
+FILTER_SIGMA_S = 0.003  # SD of the optional Gaussian filter on the force traces
+
+
+def gaussian_filter(trace: np.ndarray, sigma_samples: float) -> np.ndarray:
+    """Gaussian smoothing (kernel truncated at 4 SD, edges padded by reflection, or with the
+    edge values for traces shorter than the kernel)."""
+    if sigma_samples <= 0 or len(trace) < 2:
+        return trace.copy()
+    half = int(np.ceil(4 * sigma_samples))
+    k = np.exp(-0.5 * (np.arange(-half, half + 1) / sigma_samples) ** 2)
+    k /= k.sum()
+    mode = "reflect" if len(trace) > half else "edge"
+    padded = np.pad(trace.astype(float), half, mode=mode)
+    return np.convolve(padded, k, mode="valid").astype(trace.dtype)
 
 
 def default_config_path() -> str | None:
@@ -50,6 +64,7 @@ class TrialSegment:
     outcome: str
     t_to_end: np.ndarray            # (s) sample time relative to the end of the response (<= 0)
     force: dict[int, np.ndarray]    # load-cell channel -> grams (raw sign, baseline subtracted)
+    force_filtered: dict[int, np.ndarray]  # same, Gaussian-filtered (FILTER_SIGMA_S) over the whole trial
 
 
 @dataclass
@@ -156,9 +171,12 @@ class DJClient:
             m = (tm >= start) & (tm <= end)
             if m.sum() < 2:
                 continue
+            # filter the whole trial before cutting out the response, so its ends are not edge-affected
+            sigma = FILTER_SIGMA_S / float(np.median(np.diff(tm)))
             out[int(b)].trials.append(TrialSegment(
                 trial=t, outcome=str(oc), t_to_end=(tm[m] - min(end, tm[-1])).astype(np.float32),
                 force={ch: f[m] for ch, f in forces[t].items()},
+                force_filtered={ch: gaussian_filter(f, sigma)[m] for ch, f in forces[t].items()},
             ))
         return [out[int(b)] for b in blocks]
 
@@ -208,7 +226,8 @@ class ActionAxis:
     grams_per_raw: float | None = None  # current calibration of that channel
 
 
-def forces_to_actions(bd: BlockData, seg: TrialSegment, axes: tuple[ActionAxis, ActionAxis]):
+def forces_to_actions(bd: BlockData, seg: TrialSegment, axes: tuple[ActionAxis, ActionAxis],
+                      filtered: bool = False):
     """(action0, action1) the current rig would compute for the forces of an earlier trial.
 
     The physical force is matched by direction, so a session recorded on another rig (or with
@@ -228,12 +247,13 @@ def forces_to_actions(bd: BlockData, seg: TrialSegment, axes: tuple[ActionAxis, 
                 src, sign = opposite[0], -1.0
             else:
                 raise KeyError(f"no channel measured {ax.direction} in session {bd.session}")
-        if src not in seg.force:
+        force = seg.force_filtered if filtered else seg.force
+        if src not in force:
             raise KeyError(f"no force trace for load-cell channel {src}")
         gpr = ax.grams_per_raw or bd.grams_per_raw.get(src)
         if not gpr:
             raise KeyError(f"no load-cell calibration for channel {ax.channel}")
-        out.append(sign * seg.force[src].astype(float) / gpr * ax.slope)
+        out.append(sign * force[src].astype(float) / gpr * ax.slope)
     return out[0], out[1]
 
 

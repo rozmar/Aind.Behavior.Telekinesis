@@ -1556,10 +1556,13 @@ class ConfigTab(ttk.Frame):
         self._ov_last_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(ov_row, text=f"Last {dj_overlay.LAST_WINDOW_S:g} s before reward (hits)",
                         variable=self._ov_last_var).pack(side="left", padx=(8, 0))
+        self._ov_filter_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(ov_row, text=f"Gaussian filter ({dj_overlay.FILTER_SIGMA_S * 1000:g} ms)",
+                        variable=self._ov_filter_var).pack(side="left", padx=(8, 0))
         self._ov_show_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(ov_row, text="Show", variable=self._ov_show_var).pack(side="left", padx=(8, 0))
         ttk.Button(ov_row, text="Clear", width=6, command=self._ov_clear).pack(side="left", padx=(6, 0))
-        for v in (self._ov_mode_var, self._ov_last_var, self._ov_show_var):
+        for v in (self._ov_mode_var, self._ov_last_var, self._ov_filter_var, self._ov_show_var):
             v.trace_add("write", lambda *_: self._schedule_lut_update())
         self._ov_status_var = tk.StringVar(value="")
         ttk.Label(lut_frame, textvariable=self._ov_status_var, foreground="gray",
@@ -2448,6 +2451,8 @@ class ConfigTab(ttk.Frame):
             else:
                 self._ov_draw_trajectories(traces, lat_ends, ap_ends)
             what = f"hits, last {dj_overlay.LAST_WINDOW_S:g} s before reward" if last else "response period"
+            if self._ov_filter_var.get():
+                what += f", {dj_overlay.FILTER_SIGMA_S * 1000:g} ms Gaussian"
             labels = ", ".join(f"{bd.subject_id} {bd.label}" for bd in self._ov_blocks)
             unit = "time in force space" if heatmap else "trajectories; hollow dot = reward beyond LUT edge"
             pct = 100.0 * n_out / n_samples if n_samples else 0.0
@@ -2477,7 +2482,7 @@ class ConfigTab(ttk.Frame):
                 m = dj_overlay.select_samples(seg, last)
                 if m is None:
                     continue
-                a0, a1 = dj_overlay.forces_to_actions(bd, seg, axes)
+                a0, a1 = dj_overlay.forces_to_actions(bd, seg, axes, filtered=self._ov_filter_var.get())
                 a0, a1 = a0[m], a1[m]
                 n_samples += len(a0)
                 n_out += int(np.count_nonzero((a0 < min(lat_rng)) | (a0 > max(lat_rng))
@@ -2503,8 +2508,7 @@ class ConfigTab(ttk.Frame):
             color = colors[i % len(colors)]
             segs, ends = [], []
             for x, y, _dt, outcome in block_traces:
-                idx = np.unique(np.r_[0:len(x):10, len(x) - 1])   # ~100 Hz is plenty to draw
-                segs.append(np.column_stack((x[idx], y[idx])))
+                segs.append(np.column_stack((x, y)))
                 if outcome == "hit":
                     ends.append((x[-1], y[-1]))
             alpha = float(np.clip(12.0 / len(segs), 0.15, 0.6))   # fainter when many trials
