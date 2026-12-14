@@ -4,9 +4,12 @@ Telekinesis Task GUI
 
 Tab 1 – Task Configuration: mouse profile selector, task parameters, 2D LUT editor, config generation, task launch.
 Tab 2 – Live Monitor: ZMQ subscriber, trial performance plot (time-to-reward vs trial), stats, event log.
+Thermal Camera tab: TC001 preview and lossless recording, synced to Bonsai events (see thermal_camera.py).
+LUT overlay: force trajectories / heatmaps of earlier blocks from the NDNF DataJoint pipeline (see dj_overlay.py).
 
 Requirements (all already in the project venv):
     matplotlib, numpy, Pillow, pyzmq
+    optional, for the LUT overlay: the 'dj' extra (uv sync --extra gui --extra dj --inexact)
 Run:
     python set_up_task/task_gui.py
 """
@@ -34,7 +37,13 @@ import matplotlib.ticker as ticker
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
-from PIL import Image
+from PIL import Image, ImageTk
+
+import dj_overlay
+import thermal_camera
+from thermal_camera import host_clock
+from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
 
 # Position-control LUT must never be 0 or negative — it's sampled directly as a
 # lickport position, and 0/negative would sit at or past "close" in a way that's
@@ -574,6 +583,145 @@ def save_preset(name: str, params: dict):
         json.dump(params, f, indent=2)
 
 
+# ── DataJoint overlay ──────────────────────────────────────────────────────────
+
+DJ_SETTINGS_PATH = LOCAL_DIR / "dj_settings.json"
+
+# Trajectory colour per overlaid block: hues outside viridis (no blue/green/yellow/purple),
+# so every block stays visible on the dark and on the bright end of the LUT.
+_OVERLAY_COLORS = ["#000000", "#e41a1c", "#ffffff", "#ff00ff", "#ff7f00", "#8c510a", "#f781bf", "#7f0000"]
+
+
+def load_dj_settings() -> dict:
+    try:
+        return json.loads(DJ_SETTINGS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_dj_settings(settings: dict) -> None:
+    DJ_SETTINGS_PATH.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+
+
+class OverlayPicker(tk.Toplevel):
+    """Pick blocks of earlier sessions (any number, from any sessions of one subject) to overlay
+    on the LUT. Selecting a session row selects all of its blocks."""
+
+    def __init__(self, tab: "ConfigTab", subject: str):
+        super().__init__(tab)
+        self._tab = tab
+        self.title("Overlay force trajectories")
+        self.geometry("560x460")
+
+        row = ttk.Frame(self)
+        row.pack(fill="x", padx=6, pady=(6, 2))
+        ttk.Label(row, text="Subject:").pack(side="left")
+        self._subject_var = tk.StringVar(value=subject)
+        cb = ttk.Combobox(row, textvariable=self._subject_var, width=16,
+                          values=sorted(n for n in tab._profiles if n))
+        cb.pack(side="left", padx=4)
+        cb.bind("<<ComboboxSelected>>", lambda _: self._load())
+        cb.bind("<Return>", lambda _: self._load())
+        ttk.Button(row, text="Load sessions", command=self._load).pack(side="left")
+
+        row = ttk.Frame(self)
+        row.pack(fill="x", padx=6, pady=2)
+        ttk.Label(row, text="DB config:").pack(side="left")
+        self._cfg_var = tk.StringVar(
+            value=tab._ov_settings.get("dj_config_path") or dj_overlay.default_config_path() or "")
+        ttk.Entry(row, textvariable=self._cfg_var).pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(row, text="Browse…", command=self._browse).pack(side="left")
+
+        tf = ttk.Frame(self)
+        tf.pack(fill="both", expand=True, padx=6, pady=4)
+        cols = ("date", "rig", "feedback", "trials", "hits")
+        self._tree = ttk.Treeview(tf, columns=cols, show="tree headings", selectmode="extended")
+        self._tree.heading("#0", text="Session / block")
+        self._tree.column("#0", width=130, stretch=False)
+        for c, w in zip(cols, (90, 80, 90, 55, 70)):
+            self._tree.heading(c, text=c.capitalize())
+            self._tree.column(c, width=w, anchor="center")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=self._tree.yview)
+        self._tree.configure(yscrollcommand=sb.set)
+        self._tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        self._tree.bind("<Double-1>", lambda _: self._apply())
+
+        row = ttk.Frame(self)
+        row.pack(fill="x", padx=6, pady=(0, 6))
+        self._status_var = tk.StringVar(value="Ctrl/Shift-click to pick several blocks; a session row means all its blocks.")
+        ttk.Label(row, textvariable=self._status_var, foreground="gray", wraplength=330).pack(side="left")
+        ttk.Button(row, text="Close", command=self.destroy).pack(side="right")
+        ttk.Button(row, text="Overlay selected", command=self._apply).pack(side="right", padx=4)
+
+        if subject:
+            self._load()
+
+    def _browse(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self, title="DataJoint config (dj_local_conf.json)",
+                                          filetypes=[("JSON", "*.json"), ("All files", "*.*")])
+        if path:
+            self._cfg_var.set(path)
+
+    def _load(self):
+        subject = self._subject_var.get().strip()
+        if not subject:
+            return
+        cfg = self._cfg_var.get().strip()
+        if cfg and cfg != self._tab._ov_settings.get("dj_config_path"):
+            self._tab._ov_set_config_path(cfg)
+        self._status_var.set(f"Loading sessions of {subject}…")
+        self._tree.delete(*self._tree.get_children())
+        self._tab._ov_list_blocks(subject, lambda rows, err: self._fill(subject, rows, err))
+
+    def _fill(self, subject, rows, err):
+        if not self.winfo_exists() or subject != self._subject_var.get().strip():
+            return
+        if err is not None:
+            self._status_var.set(f"Could not read sessions: {err}")
+            return
+        if not rows:
+            self._status_var.set(f"No sessions of {subject} in the pipeline.")
+            return
+        shown = {(bd.session, bd.block) for bd in self._tab._ov_blocks if bd.subject_id == subject}
+        sessions: dict = {}
+        for r in rows:
+            sessions.setdefault(r["session"], []).append(r)
+        for i, (s, blocks) in enumerate(sessions.items()):
+            n = sum(b["n_trials"] for b in blocks)
+            h = sum(b["n_hits"] for b in blocks)
+            sid = f"s{s}"
+            self._tree.insert("", "end", iid=sid, text=f"Session {s}", open=(i == 0),
+                              values=(blocks[0]["session_date"], blocks[0]["rig"], "", n,
+                                      f"{100 * h / n:.0f}%" if n else "–"))
+            for b in blocks:
+                bid = f"s{s}_b{b['block']}"
+                self._tree.insert(sid, "end", iid=bid, text=f"Block {b['block']}",
+                                  values=("", "", b["feedback_type"], b["n_trials"],
+                                          f"{b['n_hits']}/{b['n_trials']}"))
+                if (s, b["block"]) in shown:
+                    self._tree.item(sid, open=True)
+                    self._tree.selection_add(bid)
+        self._status_var.set(f"{len(sessions)} sessions of {subject}. Pick blocks, then 'Overlay selected'.")
+
+    def _apply(self):
+        subject = self._subject_var.get().strip()
+        pairs = []
+        for iid in self._tree.selection():
+            children = self._tree.get_children(iid)
+            for bid in (children or (iid,)):
+                s, b = bid[1:].split("_b")
+                if (int(s), int(b)) not in pairs:
+                    pairs.append((int(s), int(b)))
+        if not pairs:
+            self._status_var.set("Select at least one block or session.")
+            return
+        pairs.sort(key=lambda p: (-p[0], p[1]))
+        self._status_var.set(f"Overlaying {len(pairs)} block(s)…")
+        self._tab._ov_load(subject, pairs)
+
+
 # ── ZMQ subscriber ─────────────────────────────────────────────────────────────
 
 class ZmqSubscriberThread(threading.Thread):
@@ -581,8 +729,11 @@ class ZmqSubscriberThread(threading.Thread):
     into a queue for the main tkinter thread to process."""
 
     def __init__(self, host: str, port: int, topic: str, event_queue: queue.Queue,
-                 debug: bool = False):
+                 debug: bool = False, listener=None):
         super().__init__(daemon=True)
+        # Optional listener(name, harp_ts, payload, host_time_received), called on
+        # this thread as soon as a message is parsed (used for camera sync).
+        self.listener    = listener
         self.host        = host
         self.port        = port
         self.topic       = topic
@@ -615,6 +766,7 @@ class ZmqSubscriberThread(threading.Thread):
         while not self._stop.is_set():
             try:
                 frames = sock.recv_multipart()
+                self._recv_t = host_clock()
                 if self.debug:
                     # Emit the raw frame bytes so the user can see exactly what arrived
                     raw = f"{len(frames)} frame(s): " + " | ".join(
@@ -657,6 +809,9 @@ class ZmqSubscriberThread(threading.Thread):
             ts      = float(ts_raw) if ts_raw is not None else time.time()
             payload = body.get("data")
             self.event_queue.put((event_name, ts, payload))
+            if self.listener is not None:
+                self.listener(event_name, float(ts_raw) if ts_raw is not None else None,
+                              payload, self._recv_t)
         except Exception as exc:
             self.event_queue.put(("__parse_err__", time.time(), str(exc)))
 
@@ -824,11 +979,14 @@ class BackupTab(ttk.Frame):
         super().__init__(parent)
         self._daemon: BackupDaemon | None = None
         self._queue: queue.Queue = queue.Queue()
-        self._auto_var = tk.BooleanVar(value=False)
+        self._auto_var = tk.BooleanVar(value=True)   # auto-backup on by default
         self._interval_var = tk.IntVar(value=5)
         self._delete_var = tk.BooleanVar(value=True)
         self._build_ui()
         self._poll()
+        if self._auto_var.get():
+            # start the daemon (and enable the delete option) as if the box had been ticked
+            self.after(1000, self._on_auto_toggle)
 
     def _read_rig(self):
         rig_path = LOCAL_DIR / "AindBehaviorTelekinesisRig.json"
@@ -956,6 +1114,8 @@ class BackupTab(ttk.Frame):
 class ConfigTab(ttk.Frame):
     def __init__(self, parent):
         super().__init__(parent)
+        # Called as on_task_started(session_folder, bonsai_process) after launch
+        self.on_task_started = None
         self._profiles: dict         = load_mouse_profiles()
         self._presets: dict          = load_presets()
         self._params: dict           = deepcopy(DEFAULT_PARAMS)
@@ -976,6 +1136,15 @@ class ConfigTab(ttk.Frame):
         self._lut_ap_unit:  str = "au"
         self._lut_value_label: str = "value"
         self._lut_travel: float = 0.0
+        # Overlay of earlier sessions' force trajectories (DataJoint pipeline)
+        self._ov_settings: dict = load_dj_settings()
+        self._ov_client: "dj_overlay.DJClient | None" = None
+        self._ov_cache: dict = {}            # (subject, session, block) -> BlockData
+        self._ov_blocks: list = []           # BlockData currently overlaid
+        self._ov_artists: list = []
+        self._ov_queue: queue.Queue = queue.Queue()
+        self._ov_pending: int = 0
+        self._ov_picker: "OverlayPicker | None" = None
         self._build_ui()
         self._refresh_mouse_list()
 
@@ -1382,6 +1551,29 @@ class ConfigTab(ttk.Frame):
         ttk.Label(iso_row, text="(comma-separated values)", foreground="gray").pack(side="left", padx=(4, 0))
         self._iso_lines_var.trace_add("write", lambda *_: self._schedule_lut_update())
         self._lut_contour_artists = []
+
+        # Overlay of force trajectories from earlier sessions (DataJoint pipeline)
+        ov_row = ttk.Frame(lut_frame)
+        ov_row.pack(fill="x", padx=4, pady=(0, 0))
+        ttk.Label(ov_row, text="Overlay:").pack(side="left")
+        ttk.Button(ov_row, text="Pick blocks…", command=self._ov_open_picker).pack(side="left", padx=(4, 6))
+        self._ov_mode_var = tk.StringVar(value="trajectories")
+        for text, val in [("Trajectories", "trajectories"), ("Heatmap", "heatmap")]:
+            ttk.Radiobutton(ov_row, text=text, value=val, variable=self._ov_mode_var).pack(side="left")
+        self._ov_last_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(ov_row, text=f"Last {dj_overlay.LAST_WINDOW_S:g} s before reward (hits)",
+                        variable=self._ov_last_var).pack(side="left", padx=(8, 0))
+        self._ov_filter_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(ov_row, text=f"Gaussian filter ({dj_overlay.FILTER_SIGMA_S * 1000:g} ms)",
+                        variable=self._ov_filter_var).pack(side="left", padx=(8, 0))
+        self._ov_show_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(ov_row, text="Show", variable=self._ov_show_var).pack(side="left", padx=(8, 0))
+        ttk.Button(ov_row, text="Clear", width=6, command=self._ov_clear).pack(side="left", padx=(6, 0))
+        for v in (self._ov_mode_var, self._ov_last_var, self._ov_filter_var, self._ov_show_var):
+            v.trace_add("write", lambda *_: self._schedule_lut_update())
+        self._ov_status_var = tk.StringVar(value="")
+        ttk.Label(lut_frame, textvariable=self._ov_status_var, foreground="gray",
+                  font=("TkDefaultFont", 8)).pack(anchor="w", padx=8)
 
         canvas_frame = ttk.Frame(lut_frame)
         canvas_frame.pack(fill="both", expand=True, padx=4, pady=(0, 4))
@@ -2117,9 +2309,260 @@ class ConfigTab(ttk.Frame):
                 except Exception:
                     pass
 
+            self._draw_overlay(p, lat_disp, ap_disp)
+            self._lut_ax.set_xlim(lat_disp[0], lat_disp[-1])
+            self._lut_ax.set_ylim(ap_disp[-1], ap_disp[0])
             self._lut_canvas.draw_idle()
         except Exception:
             pass
+
+    # ── Overlay of earlier force trajectories (DataJoint) ─────────────────────
+
+    def _ov_get_client(self) -> "dj_overlay.DJClient":
+        path = self._ov_settings.get("dj_config_path") or dj_overlay.default_config_path()
+        if not path or not Path(path).exists():
+            raise RuntimeError("No DataJoint config file set: choose one in 'Pick blocks…'.")
+        if self._ov_client is None or self._ov_client.config_path != path:
+            self._ov_client = dj_overlay.DJClient(path)
+        return self._ov_client
+
+    def _ov_set_config_path(self, path: str) -> None:
+        self._ov_settings["dj_config_path"] = path
+        save_dj_settings(self._ov_settings)
+        self._ov_client = None
+
+    def _ov_run(self, fn, on_done) -> None:
+        """Run fn() in a worker thread; on_done(result, error) is called on the Tk thread."""
+        def work():
+            try:
+                self._ov_queue.put((on_done, fn(), None))
+            except Exception as e:
+                self._ov_queue.put((on_done, None, e))
+        self._ov_pending += 1
+        threading.Thread(target=work, daemon=True).start()
+        if self._ov_pending == 1:
+            self.after(100, self._ov_poll)
+
+    def _ov_poll(self) -> None:
+        while True:
+            try:
+                on_done, res, err = self._ov_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._ov_pending -= 1
+            try:
+                on_done(res, err)
+            except Exception:
+                traceback.print_exc()
+        if self._ov_pending > 0:
+            self.after(100, self._ov_poll)
+
+    def _ov_open_picker(self) -> None:
+        if self._ov_picker is not None and self._ov_picker.winfo_exists():
+            self._ov_picker.lift()
+            return
+        self._ov_picker = OverlayPicker(self, self._mouse_var.get())
+
+    def _ov_list_blocks(self, subject: str, on_done) -> None:
+        try:
+            client = self._ov_get_client()
+        except Exception as e:
+            on_done(None, e)
+            return
+        self._ov_run(lambda: client.list_blocks(subject), on_done)
+
+    def _ov_load(self, subject: str, pairs: list) -> None:
+        """Overlay the given (session, block) pairs of a subject, fetching what is not cached."""
+        keys = [(subject, int(s), int(b)) for s, b in pairs]
+        missing: dict = {}
+        for _, s, b in keys:
+            if (subject, s, b) not in self._ov_cache:
+                missing.setdefault(s, []).append(b)
+
+        def show(fetched=None, err=None):
+            if err is not None:
+                self._ov_status_var.set(f"Overlay: could not load data — {err}")
+                return
+            for bd in fetched or []:
+                self._ov_cache[(subject, bd.session, bd.block)] = bd
+            self._ov_blocks = [self._ov_cache[k] for k in keys if k in self._ov_cache]
+            self._ov_show_var.set(True)
+            self._update_lut_preview()
+
+        if not missing:
+            show()
+            return
+        try:
+            client = self._ov_get_client()
+        except Exception as e:
+            show(err=e)
+            return
+
+        def fetch():
+            return [bd for s, bs in missing.items() for bd in client.fetch_blocks(subject, s, bs)]
+
+        n = sum(len(b) for b in missing.values())
+        self._ov_status_var.set(f"Overlay: loading {n} block(s) of {subject} from DataJoint…")
+        self._ov_run(fetch, show)
+
+    def _ov_clear(self) -> None:
+        self._ov_blocks = []
+        self._update_lut_preview()
+
+    def _ov_action_axes(self) -> tuple:
+        """How the current rig feeds action0 (lateral) and action1 (AP)."""
+        srcs = load_action_sources()
+        try:
+            with open(LOCAL_DIR / "AindBehaviorTelekinesisRig.json", encoding="utf-8") as f:
+                channels = (json.load(f).get("harp_load_cells") or {}).get("calibration", {}).get("channels") or []
+        except Exception:
+            channels = DEFAULT_RIG["lc_channels"]
+        slopes = {int(c["channel"]): float(c.get("slope", 1.0)) for c in channels if c.get("channel") is not None}
+        cal = self._get_calibration()
+        cal_axes = {a["idx"]: a for a in (cal or {}).get("axes", [])}
+        axes = []
+        for key, name in (("action0", "Action 0 (lateral)"), ("action1", "Action 1 (AP)")):
+            spec = srcs[key]
+            if spec.get("source") != "LoadCell":
+                raise ValueError(f"{name} is not fed by a load cell; force traces cannot be placed on it.")
+            ch = int(spec.get("channel", 0))
+            ca = cal_axes.get(ch, {})
+            axes.append(dj_overlay.ActionAxis(
+                channel=ch, slope=slopes.get(ch, 1.0),
+                direction=ca.get("direction") or None, grams_per_raw=ca.get("slope"),
+            ))
+        return tuple(axes)
+
+    def _draw_overlay(self, p: dict, lat_disp, ap_disp) -> None:
+        for a in self._ov_artists:
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self._ov_artists = []
+        if not self._ov_blocks:
+            if self._ov_pending == 0:
+                self._ov_status_var.set("")
+            return
+        if not self._ov_show_var.get():
+            self._ov_status_var.set(f"Overlay hidden ({len(self._ov_blocks)} block(s) loaded).")
+            return
+        try:
+            last = self._ov_last_var.get()
+            heatmap = self._ov_mode_var.get() == "heatmap"
+            lat_ends = (float(lat_disp[0]), float(lat_disp[-1]))
+            ap_ends  = (float(ap_disp[0]),  float(ap_disp[-1]))
+            traces, n_samples, n_out = self._ov_collect(p, lat_ends, ap_ends, last)
+            if heatmap:
+                self._ov_draw_heatmap(traces, lat_ends, ap_ends)
+            else:
+                self._ov_draw_trajectories(traces, lat_ends, ap_ends)
+            what = f"hits, last {dj_overlay.LAST_WINDOW_S:g} s before reward" if last else "response period"
+            if self._ov_filter_var.get():
+                what += f", {dj_overlay.FILTER_SIGMA_S * 1000:g} ms Gaussian"
+            labels = ", ".join(f"{bd.subject_id} {bd.label}" for bd in self._ov_blocks)
+            unit = "time in force space" if heatmap else "trajectories; hollow dot = reward beyond LUT edge"
+            pct = 100.0 * n_out / n_samples if n_samples else 0.0
+            self._ov_status_var.set(
+                f"Overlay ({unit}, {what}): {sum(len(t) for t in traces)} trials from {labels}"
+                + (f"  ·  {pct:.0f}% of samples outside the LUT range" if pct >= 0.5 else "")
+            )
+        except Exception as e:
+            for a in self._ov_artists:
+                try:
+                    a.remove()
+                except Exception:
+                    pass
+            self._ov_artists = []
+            self._ov_status_var.set(f"Overlay: {e}")
+
+    def _ov_collect(self, p: dict, lat_ends: tuple, ap_ends: tuple, last: bool):
+        """Per overlaid block, a list of (x, y, dt, outcome) per shown trial in LUT axes
+        coordinates; plus the sample count and how many fall outside the LUT range."""
+        axes = self._ov_action_axes()
+        lat_rng = (p.get("lat_range_min", -2000), p.get("lat_range_max", 2000))
+        ap_rng  = (p.get("ap_range_min", -2000),  p.get("ap_range_max", 2000))
+        traces, n_samples, n_out = [], 0, 0
+        for bd in self._ov_blocks:
+            block_traces = []
+            for seg in bd.trials:
+                m = dj_overlay.select_samples(seg, last)
+                if m is None:
+                    continue
+                a0, a1 = dj_overlay.forces_to_actions(bd, seg, axes, filtered=self._ov_filter_var.get())
+                a0, a1 = a0[m], a1[m]
+                n_samples += len(a0)
+                n_out += int(np.count_nonzero((a0 < min(lat_rng)) | (a0 > max(lat_rng))
+                                              | (a1 < min(ap_rng)) | (a1 > max(ap_rng))))
+                t = seg.t_to_end[m]
+                dt = float(np.median(np.diff(t))) if len(t) > 1 else 0.001
+                block_traces.append((dj_overlay.actions_to_plot(a0, lat_rng, lat_ends),
+                                     dj_overlay.actions_to_plot(a1, ap_rng, ap_ends), dt, seg.outcome))
+            traces.append(block_traces)
+        return traces, n_samples, n_out
+
+    def _ov_draw_trajectories(self, traces: list, lat_ends: tuple, ap_ends: tuple) -> None:
+        """One colour per block; a dot where a hit crossed the threshold. Crossings beyond the LUT
+        range (where Bonsai clamps to the edge) are drawn hollow, pinned to the LUT border."""
+        ax = self._lut_ax
+        xlo, xhi = min(lat_ends), max(lat_ends)
+        ylo, yhi = min(ap_ends), max(ap_ends)
+        colors = _OVERLAY_COLORS
+        handles = []
+        for i, (bd, block_traces) in enumerate(zip(self._ov_blocks, traces)):
+            if not block_traces:
+                continue
+            color = colors[i % len(colors)]
+            segs, ends = [], []
+            for x, y, _dt, outcome in block_traces:
+                segs.append(np.column_stack((x, y)))
+                if outcome == "hit":
+                    ends.append((x[-1], y[-1]))
+            alpha = float(np.clip(12.0 / len(segs), 0.15, 0.6))   # fainter when many trials
+            lc = LineCollection(segs, colors=[color], linewidths=0.7, alpha=alpha, zorder=3)
+            ax.add_collection(lc, autolim=False)
+            self._ov_artists.append(lc)
+            if ends:
+                e = np.array(ends)
+                inside = (e[:, 0] >= xlo) & (e[:, 0] <= xhi) & (e[:, 1] >= ylo) & (e[:, 1] <= yhi)
+                if inside.any():
+                    self._ov_artists.append(ax.scatter(e[inside, 0], e[inside, 1], s=14, color=color,
+                                                       edgecolors="black" if color == "#ffffff" else "white",
+                                                       linewidths=0.5, zorder=4))
+                if (~inside).any():
+                    self._ov_artists.append(ax.scatter(
+                        np.clip(e[~inside, 0], xlo, xhi), np.clip(e[~inside, 1], ylo, yhi), s=22,
+                        facecolors="none", edgecolors=color, linewidths=1.2, zorder=4, clip_on=False))
+            handles.append(Line2D([], [], color=color, lw=1.5,
+                                  label=f"{bd.subject_id} {bd.label} ({bd.session_date})"))
+        if handles:
+            self._ov_artists.append(ax.legend(handles=handles, fontsize=6, loc="upper right", framealpha=0.7))
+
+    def _ov_draw_heatmap(self, traces: list, lat_ends: tuple, ap_ends: tuple) -> None:
+        """Time spent per force bin over all overlaid trials (empty bins transparent)."""
+        flat = [tr for block_traces in traces for tr in block_traces]
+        if not flat:
+            return
+        x = np.concatenate([tr[0] for tr in flat])
+        y = np.concatenate([tr[1] for tr in flat])
+        w = np.concatenate([np.full(len(tr[0]), tr[2]) for tr in flat])
+        xe = np.linspace(min(lat_ends), max(lat_ends), 61)
+        ye = np.linspace(min(ap_ends), max(ap_ends), 61)
+        h, _, _ = np.histogram2d(x, y, bins=[xe, ye], weights=w)
+        h = h.T
+        if h.max() <= 0:
+            return
+        # One colour, opacity = time spent (sqrt-scaled, saturating at the 98th percentile of
+        # occupied bins so the resting spot does not drown the rest): reads on any LUT colormap.
+        top = float(np.percentile(h[h > 0], 98))
+        level = np.sqrt(np.clip(h / top, 0.0, 1.0))
+        rgba = np.zeros(h.shape + (4,))
+        rgba[..., :3] = (1.0, 0.25, 0.1)
+        rgba[..., 3] = 0.85 * level
+        self._ov_artists.append(self._lut_ax.imshow(
+            rgba, origin="lower", extent=[xe[0], xe[-1], ye[0], ye[-1]],
+            aspect="auto", interpolation="nearest", zorder=3,
+        ))
 
     def _update_speed_guide(self, p: dict, display) -> None:
         """Describe the speed map in plain terms: what counts as slow/fast for this
@@ -2567,7 +3010,7 @@ class ConfigTab(ttk.Frame):
 
     def _on_start_task(self):
         try:
-            self._generate_config()
+            session_folder = self._generate_config()
         except Exception as exc:
             messagebox.showerror("Config Error", str(exc), parent=self)
             return
@@ -2617,6 +3060,9 @@ class ConfigTab(ttk.Frame):
 
         threading.Thread(target=_stream_bonsai, args=(proc,),
                          daemon=True, name="bonsai-log").start()
+
+        if self.on_task_started is not None:
+            self.on_task_started(Path(session_folder), proc)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -3362,6 +3808,424 @@ class RigTab(ttk.Frame):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Thermal camera
+# ═══════════════════════════════════════════════════════════════════════════════
+
+THERMAL_SETTINGS_PATH = LOCAL_DIR / "thermal_settings.json"
+_THERMAL_WARMUP_S = 15 * 60
+_THERMAL_ZOOM = 2
+# Bonsai's "end experiment" stops the workflow but leaves the editor open, so the
+# recording stops this long after one of these events instead of on process exit.
+_THERMAL_END_EVENTS = ("EndExperiment", "EndSessionTime")
+_THERMAL_END_DELAY_S = 3.0
+_INFERNO_LUT = (matplotlib.colormaps["inferno"](np.linspace(0, 1, 256))[:, :3] * 255).astype(np.uint8)
+
+
+def load_thermal_settings() -> dict:
+    s = deepcopy(thermal_camera.DEFAULT_SETTINGS)
+    if THERMAL_SETTINGS_PATH.exists():
+        try:
+            s.update(json.loads(THERMAL_SETTINGS_PATH.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return s
+
+
+def _read_rig_json() -> dict:
+    try:
+        return json.loads((LOCAL_DIR / "AindBehaviorTelekinesisRig.json").read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _zmq_endpoint_from_rig() -> tuple[str, int, str]:
+    """(host, port, topic) of the Bonsai ZMQ publisher, from the rig JSON."""
+    zp = _read_rig_json().get("zmq_publisher") or {}
+    conn = zp.get("connection_string", DEFAULT_RIG["zmq_connection"])
+    topic = zp.get("topic", DEFAULT_RIG["zmq_topic"])
+    addr = conn.lstrip("@>").split("://", 1)[-1]
+    host, _, port = addr.rpartition(":")
+    host = "localhost" if host in ("", "*", "0.0.0.0") else host
+    return host, int(port or 5556), topic
+
+
+class ThermalTab(ttk.Frame):
+    """Thermal camera preview and recording, synchronised to Bonsai via ZMQ events."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._settings = load_thermal_settings()
+        self._capture: thermal_camera.CaptureThread | None = None
+        self._recorder: thermal_camera.Recorder | None = None
+        self._subscriber: ZmqSubscriberThread | None = None
+        self._zmq_queue: queue.Queue = queue.Queue()
+        self._zmq_status = "—"
+        self._bonsai_proc = None
+        self._session_folder: Path | None = None
+        self._last_temp: np.ndarray | None = None
+        self._photo = None
+        self._mouse_xy: tuple | None = None
+        self._stop_at: float | None = None   # host_clock() time of a pending auto-stop
+        self._build_ui()
+        self.after(100, self._tick)
+
+    # ── UI ─────────────────────────────────────────────────────────────────────
+
+    def _build_ui(self):
+        left = ttk.Frame(self)
+        left.pack(side="left", fill="y", padx=6, pady=6)
+
+        # Camera
+        cam = ttk.LabelFrame(left, text="Camera")
+        cam.pack(fill="x", pady=(0, 6))
+        row = ttk.Frame(cam); row.pack(fill="x", padx=4, pady=4)
+        ttk.Label(row, text="Device index:").pack(side="left")
+        self._dev_var = tk.StringVar(value=str(self._settings["device_index"]))
+        self._dev_entry = ttk.Spinbox(row, from_=0, to=9, width=4, textvariable=self._dev_var)
+        self._dev_entry.pack(side="left", padx=4)
+        self._cam_btn = ttk.Button(row, text="Start Camera", command=self._toggle_camera)
+        self._cam_btn.pack(side="left", padx=4)
+        self._cam_status = ttk.Label(cam, text="●  Stopped", foreground="gray")
+        self._cam_status.pack(anchor="w", padx=6)
+        self._cam_info = ttk.Label(cam, text="", font=("TkDefaultFont", 8))
+        self._cam_info.pack(anchor="w", padx=6, pady=(0, 4))
+
+        # Recording
+        rec = ttk.LabelFrame(left, text="Recording")
+        rec.pack(fill="x", pady=(0, 6))
+        grid = ttk.Frame(rec); grid.pack(fill="x", padx=4, pady=4)
+        self._fps_var = tk.StringVar(value=f"{self._settings['frame_rate']:g}")
+        self._every_var = tk.StringVar(value=str(self._settings["new_file_every_n_trials"]))
+        self._settings_widgets = []
+        for r, (label, var, hint) in enumerate([
+            ("Frame rate (fps):", self._fps_var, f"≤ {thermal_camera.SENSOR_FPS:g} (sensor rate)"),
+            ("New file every N trials:", self._every_var, "0 = one file"),
+        ]):
+            ttk.Label(grid, text=label).grid(row=r, column=0, sticky="w")
+            e = ttk.Entry(grid, textvariable=var, width=7)
+            e.grid(row=r, column=1, padx=4, pady=1)
+            ttk.Label(grid, text=hint, foreground="gray").grid(row=r, column=2, sticky="w")
+            self._settings_widgets.append(e)
+        self._auto_var = tk.BooleanVar(value=bool(self._settings["record_with_task"]))
+        cb = ttk.Checkbutton(rec, text="Record automatically when the task starts",
+                             variable=self._auto_var, command=self._save_settings)
+        cb.pack(anchor="w", padx=4)
+        self._rec_btn = ttk.Button(rec, text="Start Recording", command=self._toggle_recording)
+        self._rec_btn.pack(anchor="w", padx=4, pady=4)
+        self._rec_status = ttk.Label(rec, text="●  Not recording", foreground="gray")
+        self._rec_status.pack(anchor="w", padx=6)
+        self._rec_info = ttk.Label(rec, text="", font=("Consolas", 8), justify="left")
+        self._rec_info.pack(anchor="w", padx=6, pady=(0, 4))
+
+        # Calibration
+        cal = ttk.LabelFrame(left, text="Calibration  (°C = raw × scale + offset)")
+        cal.pack(fill="x", pady=(0, 6))
+        g2 = ttk.Frame(cal); g2.pack(fill="x", padx=4, pady=4)
+        self._scale_var = tk.StringVar(value=repr(float(self._settings["raw_scale"])))
+        self._offset_var = tk.StringVar(value=repr(float(self._settings["raw_offset"])))
+        for r, (label, var) in enumerate([("Scale (°C/count):", self._scale_var),
+                                          ("Offset (°C):", self._offset_var)]):
+            ttk.Label(g2, text=label).grid(row=r, column=0, sticky="w")
+            e = ttk.Entry(g2, textvariable=var, width=12)
+            e.grid(row=r, column=1, padx=4, pady=1)
+            self._settings_widgets.append(e)
+        ttk.Label(cal, text="Raw counts are always saved; this only sets the\n"
+                            "°C shown here and noted in recording.json.",
+                  foreground="gray", font=("TkDefaultFont", 8)).pack(anchor="w", padx=6)
+        ttk.Button(cal, text="Save Settings", command=self._on_save_settings).pack(
+            anchor="w", padx=4, pady=4)
+
+        # Display range
+        disp = ttk.LabelFrame(left, text="Preview colour range")
+        disp.pack(fill="x")
+        g3 = ttk.Frame(disp); g3.pack(fill="x", padx=4, pady=4)
+        self._range_auto = tk.BooleanVar(value=True)
+        ttk.Checkbutton(g3, text="Auto", variable=self._range_auto).grid(row=0, column=0, sticky="w")
+        self._lo_var = tk.StringVar(value="20")
+        self._hi_var = tk.StringVar(value="38")
+        ttk.Label(g3, text="Min °C").grid(row=0, column=1, padx=(8, 2))
+        ttk.Entry(g3, textvariable=self._lo_var, width=6).grid(row=0, column=2)
+        ttk.Label(g3, text="Max °C").grid(row=0, column=3, padx=(8, 2))
+        ttk.Entry(g3, textvariable=self._hi_var, width=6).grid(row=0, column=4)
+
+        # Preview
+        right = ttk.LabelFrame(self, text="Thermal preview")
+        right.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        self._img_lbl = tk.Label(right, bg="black",
+                                 width=thermal_camera.SENSOR_SHAPE[0] * _THERMAL_ZOOM,
+                                 height=thermal_camera.SENSOR_SHAPE[1] * _THERMAL_ZOOM)
+        self._img_lbl.pack(anchor="nw", padx=6, pady=6)
+        self._img_lbl.bind("<Motion>", lambda e: setattr(self, "_mouse_xy", (e.x, e.y)))
+        self._img_lbl.bind("<Leave>", lambda e: setattr(self, "_mouse_xy", None))
+        self._temp_lbl = ttk.Label(right, text="", font=("Consolas", 10))
+        self._temp_lbl.pack(anchor="w", padx=6)
+        self._hover_lbl = ttk.Label(right, text="", font=("Consolas", 10, "bold"))
+        self._hover_lbl.pack(anchor="w", padx=6)
+
+    # ── Settings ───────────────────────────────────────────────────────────────
+
+    def _read_settings(self) -> dict:
+        """Settings from the widgets; raises ValueError with a readable message."""
+        s = dict(self._settings)
+        try:
+            s["device_index"] = int(self._dev_var.get())
+            s["frame_rate"] = float(self._fps_var.get())
+            s["new_file_every_n_trials"] = int(self._every_var.get())
+            s["raw_scale"] = float(self._scale_var.get())
+            s["raw_offset"] = float(self._offset_var.get())
+        except ValueError:
+            raise ValueError("Thermal settings: device index and N trials must be integers; "
+                             "frame rate, scale and offset must be numbers.")
+        if not 0 < s["frame_rate"] <= thermal_camera.SENSOR_FPS:
+            raise ValueError(f"Frame rate must be between 0 and {thermal_camera.SENSOR_FPS:g} fps "
+                             "(the camera runs at a fixed 25 fps).")
+        if s["new_file_every_n_trials"] < 0:
+            raise ValueError("N trials must be 0 or more.")
+        s["record_with_task"] = bool(self._auto_var.get())
+        return s
+
+    def _save_settings(self):
+        try:
+            self._settings = self._read_settings()
+        except ValueError:
+            self._settings["record_with_task"] = bool(self._auto_var.get())
+        THERMAL_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        THERMAL_SETTINGS_PATH.write_text(json.dumps(self._settings, indent=2), encoding="utf-8")
+
+    def _on_save_settings(self):
+        try:
+            self._read_settings()
+        except ValueError as exc:
+            messagebox.showerror("Thermal Settings", str(exc), parent=self)
+            return
+        self._save_settings()
+
+    # ── Camera ─────────────────────────────────────────────────────────────────
+
+    def _camera_running(self) -> bool:
+        return self._capture is not None and self._capture.is_alive()
+
+    def _start_camera(self) -> bool:
+        if self._camera_running():
+            return True
+        try:
+            idx = int(self._dev_var.get())
+        except ValueError:
+            messagebox.showerror("Thermal Camera", "Device index must be an integer.", parent=self)
+            return False
+        self._capture = thermal_camera.CaptureThread(idx)
+        self._capture.start()
+        return True
+
+    def _stop_camera(self):
+        if self._recorder is not None:
+            self._stop_recording()
+        if self._capture is not None:
+            self._capture.stop()
+            self._capture.join(timeout=3)
+            self._capture = None
+
+    def _toggle_camera(self):
+        if self._camera_running():
+            self._stop_camera()
+        else:
+            self._start_camera()
+
+    # ── Recording ──────────────────────────────────────────────────────────────
+
+    def on_task_started(self, session_folder: Path, proc):
+        """Called by the Task Configuration tab right after Bonsai is launched."""
+        self._session_folder = Path(session_folder)
+        self._bonsai_proc = proc
+        if not self._auto_var.get():
+            return
+        if self._recorder is not None:
+            self._stop_recording()
+        self._start_recording(self._session_folder)
+
+    def _toggle_recording(self):
+        if self._recorder is not None:
+            self._stop_recording()
+            return
+        if self._bonsai_proc is not None and self._bonsai_proc.poll() is None and self._session_folder:
+            folder = self._session_folder
+        else:
+            data_dir = Path(_read_rig_json().get("data_directory", DEFAULT_RIG["data_directory"]))
+            folder = data_dir / f"thermal_{datetime.datetime.now():%Y-%m-%dT%H%M%S}"
+        self._start_recording(folder)
+
+    def _start_recording(self, session_folder: Path):
+        try:
+            settings = self._read_settings()
+        except ValueError as exc:
+            messagebox.showerror("Thermal Recording", str(exc), parent=self)
+            return
+        self._settings = settings
+        self._save_settings()
+        if not self._start_camera():
+            return
+        base = session_folder / "behavior-videos"
+        folder, n = base / "ThermalCamera", 1
+        while folder.exists() and any(folder.iterdir()):
+            n += 1
+            folder = base / f"ThermalCamera_{n}"
+        try:
+            self._recorder = thermal_camera.Recorder(
+                folder, settings, session_folder=session_folder,
+                camera_uptime_s=self._capture.uptime())
+        except Exception as exc:
+            self._recorder = None
+            messagebox.showerror("Thermal Recording", f"Could not start recording:\n{exc}", parent=self)
+            return
+        self._capture.recorder = self._recorder
+        self._stop_at = None
+        host, port, topic = _zmq_endpoint_from_rig()
+        self._subscriber = ZmqSubscriberThread(host, port, topic, self._zmq_queue,
+                                               listener=self._recorder.on_event)
+        self._subscriber.start()
+        self._zmq_status = f"connecting to {host}:{port} ({topic})"
+        for w in self._settings_widgets + [self._dev_entry]:
+            w.config(state="disabled")
+        self._rec_btn.config(text="Stop Recording")
+        sys.stderr.write(f"[Thermal] recording to {folder}\n")
+
+    def _stop_recording(self):
+        rec, self._recorder = self._recorder, None
+        if self._capture is not None:
+            self._capture.recorder = None
+        if self._subscriber is not None:
+            self._subscriber.stop()
+            self._subscriber = None
+        if rec is not None:
+            rec.close()
+            msg = f"[Thermal] stopped: {rec.frames_written} frames, {rec.events_logged} events → {rec.folder}\n"
+            if rec.error:
+                msg += f"[Thermal] ERROR during recording: {rec.error}\n"
+            sys.stderr.write(msg)
+        for w in self._settings_widgets + [self._dev_entry]:
+            w.config(state="normal")
+        self._rec_btn.config(text="Start Recording")
+
+    def shutdown(self):
+        self._stop_camera()
+
+    # ── Periodic update ────────────────────────────────────────────────────────
+
+    def _tick(self):
+        try:
+            self._update()
+        finally:
+            self.after(100, self._tick)
+
+    def _update(self):
+        # Drain the ZMQ queue (the recorder already got the events via the listener)
+        while True:
+            try:
+                name, _, payload = self._zmq_queue.get_nowait()
+            except queue.Empty:
+                break
+            if name == "__connected__":
+                self._zmq_status = "connected (waiting for events)"
+            elif name == "__error__":
+                self._zmq_status = f"error: {payload}"
+            elif not name.startswith("__"):
+                self._zmq_status = f"last event: {name}"
+                if name in _THERMAL_END_EVENTS and self._recorder is not None and self._stop_at is None:
+                    self._stop_at = host_clock() + _THERMAL_END_DELAY_S
+                    sys.stderr.write(f"[Thermal] {name} received — stopping in {_THERMAL_END_DELAY_S:g} s\n")
+
+        if self._stop_at is not None and host_clock() >= self._stop_at:
+            self._stop_at = None
+            if self._recorder is not None:
+                self._stop_recording()
+
+        # Stop when Bonsai exits
+        if (self._recorder is not None and self._bonsai_proc is not None
+                and self._bonsai_proc.poll() is not None
+                and self._recorder.folder.parent.parent == self._session_folder):
+            sys.stderr.write("[Thermal] Bonsai exited — stopping thermal recording\n")
+            self._bonsai_proc = None
+            self._stop_recording()
+
+        cap = self._capture
+        if cap is None:
+            self._cam_status.config(text="●  Stopped", foreground="gray")
+            self._cam_btn.config(text="Start Camera")
+            self._cam_info.config(text="")
+        else:
+            self._cam_btn.config(text="Stop Camera" if cap.is_alive() else "Start Camera")
+            if cap.status == "error":
+                self._cam_status.config(text=f"●  Error: {cap.error}", foreground="#c62828",
+                                        wraplength=330)
+                if self._recorder is not None:
+                    self._stop_recording()
+            elif cap.status == "opening":
+                self._cam_status.config(text="●  Opening…", foreground="orange")
+            elif cap.status == "running":
+                self._cam_status.config(text="●  Running", foreground="#2e7d32")
+            up = cap.uptime() or 0
+            fps = cap.measured_fps()
+            warm = "" if up >= _THERMAL_WARMUP_S else \
+                f"   warming up ({(_THERMAL_WARMUP_S - up) / 60:.0f} min left)"
+            self._cam_info.config(
+                text=f"{'—' if fps is None else f'{fps:.1f}'} fps   up {up / 60:.1f} min   "
+                     f"gaps {cap.gaps}{warm}",
+                foreground="#e65100" if warm else "black")
+
+        rec = self._recorder
+        if rec is None:
+            self._rec_status.config(text="●  Not recording", foreground="gray")
+            self._rec_info.config(text="")
+        else:
+            self._rec_status.config(
+                text="●  Recording" + (f"  —  ERROR: {rec.error}" if rec.error else ""),
+                foreground="#c62828", wraplength=330)
+            off = rec.harp_offset()
+            elapsed = host_clock() - rec.started_at
+            self._rec_info.config(text=(
+                f"folder  {rec.folder}\n"
+                f"file    {rec.current_file}\n"
+                f"frames  {rec.frames_written}  ({elapsed / 60:.1f} min)   frozen {rec.duplicates}\n"
+                f"trial   {rec._trial if rec._trial is not None else '—'}   events {rec.events_logged}\n"
+                f"harp    {'no events yet' if off is None else f'offset {off:+.3f} s'}\n"
+                f"zmq     {self._zmq_status}"))
+
+        latest = cap.latest() if cap is not None else None
+        if latest is not None:
+            self._draw(latest[0])
+
+    def _draw(self, frame: np.ndarray):
+        try:
+            scale = float(self._scale_var.get())
+            offset = float(self._offset_var.get())
+        except ValueError:
+            scale, offset = self._settings["raw_scale"], self._settings["raw_offset"]
+        temp = thermal_camera.raw_to_celsius(thermal_camera.thermal_raw(frame), scale, offset)
+        # Preview only: rotate 90° clockwise (recordings keep the sensor orientation)
+        temp = np.rot90(temp, k=-1)
+        self._last_temp = temp
+        lo, hi = float(temp.min()), float(temp.max())
+        if not self._range_auto.get():
+            try:
+                lo, hi = float(self._lo_var.get()), float(self._hi_var.get())
+            except ValueError:
+                pass
+        norm = np.clip((temp - lo) / max(hi - lo, 1e-6) * 255, 0, 255).astype(np.uint8)
+        img = Image.fromarray(_INFERNO_LUT[norm]).resize(
+            (temp.shape[1] * _THERMAL_ZOOM, temp.shape[0] * _THERMAL_ZOOM), Image.NEAREST)
+        self._photo = ImageTk.PhotoImage(img)
+        self._img_lbl.config(image=self._photo, width=img.width, height=img.height)
+        self._temp_lbl.config(text=f"min {temp.min():5.1f} °C   max {temp.max():5.1f} °C   "
+                                   f"median {np.median(temp):5.1f} °C   (colour {lo:.1f}–{hi:.1f})")
+        if self._mouse_xy is not None:
+            x, y = (v // _THERMAL_ZOOM for v in self._mouse_xy)
+            if 0 <= y < temp.shape[0] and 0 <= x < temp.shape[1]:
+                self._hover_lbl.config(text=f"cursor ({x:3d},{y:3d})  {temp[y, x]:5.1f} °C")
+                return
+        self._hover_lbl.config(text="")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Log tab
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -3449,12 +4313,16 @@ class App(tk.Tk):
         self._monitor_tab = MonitorTab(nb)
         self._rig_tab     = RigTab(nb)
         self._backup_tab  = BackupTab(nb)
+        self._thermal_tab = ThermalTab(nb)
         self._log_tab     = LogTab(nb)
         nb.add(self._config_tab,  text="   Task Configuration   ")
         nb.add(self._monitor_tab, text="   Live Monitor   ")
         nb.add(self._rig_tab,     text="   Rig Config   ")
+        nb.add(self._thermal_tab, text="   Thermal Camera   ")
         nb.add(self._backup_tab,  text="   Backup   ")
         nb.add(self._log_tab,     text=LogTab._LABEL_NORMAL)
+
+        self._config_tab.on_task_started = self._thermal_tab.on_task_started
 
         _install_crash_handlers(self, self._log_tab)
 
@@ -3466,6 +4334,7 @@ class App(tk.Tk):
         if sub and sub.is_alive():
             sub.stop()
         self._backup_tab.stop_daemon()
+        self._thermal_tab.shutdown()
         self.destroy()
 
 
