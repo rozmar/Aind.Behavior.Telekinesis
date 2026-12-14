@@ -40,6 +40,13 @@ gui = [
     "pyzmq>=27.3.0",
 ]
 
+# Overlay of earlier sessions' force trajectories from the NDNF DataJoint pipeline in the task GUI
+dj = [
+    "datajoint>=0.14.6,<2.0",
+    "pymysql<1.2.0",
+    "setuptools<82",  # datajoint 0.14 imports pkg_resources
+]
+
 [dependency-groups]
 
 dev = [

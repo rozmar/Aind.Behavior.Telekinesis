@@ -5,9 +5,11 @@ Telekinesis Task GUI
 Tab 1 – Task Configuration: mouse profile selector, task parameters, 2D LUT editor, config generation, task launch.
 Tab 2 – Live Monitor: ZMQ subscriber, trial performance plot (time-to-reward vs trial), stats, event log.
 Thermal Camera tab: TC001 preview and lossless recording, synced to Bonsai events (see thermal_camera.py).
+LUT overlay: force trajectories / heatmaps of earlier blocks from the NDNF DataJoint pipeline (see dj_overlay.py).
 
 Requirements (all already in the project venv):
     matplotlib, numpy, Pillow, pyzmq
+    optional, for the LUT overlay: the 'dj' extra (uv sync --extra gui --extra dj --inexact)
 Run:
     python set_up_task/task_gui.py
 """
@@ -37,8 +39,11 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from PIL import Image, ImageTk
 
+import dj_overlay
 import thermal_camera
 from thermal_camera import host_clock
+from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
 
 # Position-control LUT must never be 0 or negative — it's sampled directly as a
 # lickport position, and 0/negative would sit at or past "close" in a way that's
@@ -578,6 +583,141 @@ def save_preset(name: str, params: dict):
         json.dump(params, f, indent=2)
 
 
+# ── DataJoint overlay ──────────────────────────────────────────────────────────
+
+DJ_SETTINGS_PATH = LOCAL_DIR / "dj_settings.json"
+
+
+def load_dj_settings() -> dict:
+    try:
+        return json.loads(DJ_SETTINGS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_dj_settings(settings: dict) -> None:
+    DJ_SETTINGS_PATH.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+
+
+class OverlayPicker(tk.Toplevel):
+    """Pick blocks of earlier sessions (any number, from any sessions of one subject) to overlay
+    on the LUT. Selecting a session row selects all of its blocks."""
+
+    def __init__(self, tab: "ConfigTab", subject: str):
+        super().__init__(tab)
+        self._tab = tab
+        self.title("Overlay force trajectories")
+        self.geometry("560x460")
+
+        row = ttk.Frame(self)
+        row.pack(fill="x", padx=6, pady=(6, 2))
+        ttk.Label(row, text="Subject:").pack(side="left")
+        self._subject_var = tk.StringVar(value=subject)
+        cb = ttk.Combobox(row, textvariable=self._subject_var, width=16,
+                          values=sorted(n for n in tab._profiles if n))
+        cb.pack(side="left", padx=4)
+        cb.bind("<<ComboboxSelected>>", lambda _: self._load())
+        cb.bind("<Return>", lambda _: self._load())
+        ttk.Button(row, text="Load sessions", command=self._load).pack(side="left")
+
+        row = ttk.Frame(self)
+        row.pack(fill="x", padx=6, pady=2)
+        ttk.Label(row, text="DB config:").pack(side="left")
+        self._cfg_var = tk.StringVar(
+            value=tab._ov_settings.get("dj_config_path") or dj_overlay.default_config_path() or "")
+        ttk.Entry(row, textvariable=self._cfg_var).pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(row, text="Browse…", command=self._browse).pack(side="left")
+
+        tf = ttk.Frame(self)
+        tf.pack(fill="both", expand=True, padx=6, pady=4)
+        cols = ("date", "rig", "feedback", "trials", "hits")
+        self._tree = ttk.Treeview(tf, columns=cols, show="tree headings", selectmode="extended")
+        self._tree.heading("#0", text="Session / block")
+        self._tree.column("#0", width=130, stretch=False)
+        for c, w in zip(cols, (90, 80, 90, 55, 70)):
+            self._tree.heading(c, text=c.capitalize())
+            self._tree.column(c, width=w, anchor="center")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=self._tree.yview)
+        self._tree.configure(yscrollcommand=sb.set)
+        self._tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        self._tree.bind("<Double-1>", lambda _: self._apply())
+
+        row = ttk.Frame(self)
+        row.pack(fill="x", padx=6, pady=(0, 6))
+        self._status_var = tk.StringVar(value="Ctrl/Shift-click to pick several blocks; a session row means all its blocks.")
+        ttk.Label(row, textvariable=self._status_var, foreground="gray", wraplength=330).pack(side="left")
+        ttk.Button(row, text="Close", command=self.destroy).pack(side="right")
+        ttk.Button(row, text="Overlay selected", command=self._apply).pack(side="right", padx=4)
+
+        if subject:
+            self._load()
+
+    def _browse(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self, title="DataJoint config (dj_local_conf.json)",
+                                          filetypes=[("JSON", "*.json"), ("All files", "*.*")])
+        if path:
+            self._cfg_var.set(path)
+
+    def _load(self):
+        subject = self._subject_var.get().strip()
+        if not subject:
+            return
+        cfg = self._cfg_var.get().strip()
+        if cfg and cfg != self._tab._ov_settings.get("dj_config_path"):
+            self._tab._ov_set_config_path(cfg)
+        self._status_var.set(f"Loading sessions of {subject}…")
+        self._tree.delete(*self._tree.get_children())
+        self._tab._ov_list_blocks(subject, lambda rows, err: self._fill(subject, rows, err))
+
+    def _fill(self, subject, rows, err):
+        if not self.winfo_exists() or subject != self._subject_var.get().strip():
+            return
+        if err is not None:
+            self._status_var.set(f"Could not read sessions: {err}")
+            return
+        if not rows:
+            self._status_var.set(f"No sessions of {subject} in the pipeline.")
+            return
+        shown = {(bd.session, bd.block) for bd in self._tab._ov_blocks if bd.subject_id == subject}
+        sessions: dict = {}
+        for r in rows:
+            sessions.setdefault(r["session"], []).append(r)
+        for i, (s, blocks) in enumerate(sessions.items()):
+            n = sum(b["n_trials"] for b in blocks)
+            h = sum(b["n_hits"] for b in blocks)
+            sid = f"s{s}"
+            self._tree.insert("", "end", iid=sid, text=f"Session {s}", open=(i == 0),
+                              values=(blocks[0]["session_date"], blocks[0]["rig"], "", n,
+                                      f"{100 * h / n:.0f}%" if n else "–"))
+            for b in blocks:
+                bid = f"s{s}_b{b['block']}"
+                self._tree.insert(sid, "end", iid=bid, text=f"Block {b['block']}",
+                                  values=("", "", b["feedback_type"], b["n_trials"],
+                                          f"{b['n_hits']}/{b['n_trials']}"))
+                if (s, b["block"]) in shown:
+                    self._tree.item(sid, open=True)
+                    self._tree.selection_add(bid)
+        self._status_var.set(f"{len(sessions)} sessions of {subject}. Pick blocks, then 'Overlay selected'.")
+
+    def _apply(self):
+        subject = self._subject_var.get().strip()
+        pairs = []
+        for iid in self._tree.selection():
+            children = self._tree.get_children(iid)
+            for bid in (children or (iid,)):
+                s, b = bid[1:].split("_b")
+                if (int(s), int(b)) not in pairs:
+                    pairs.append((int(s), int(b)))
+        if not pairs:
+            self._status_var.set("Select at least one block or session.")
+            return
+        pairs.sort(key=lambda p: (-p[0], p[1]))
+        self._status_var.set(f"Overlaying {len(pairs)} block(s)…")
+        self._tab._ov_load(subject, pairs)
+
+
 # ── ZMQ subscriber ─────────────────────────────────────────────────────────────
 
 class ZmqSubscriberThread(threading.Thread):
@@ -989,6 +1129,15 @@ class ConfigTab(ttk.Frame):
         self._lut_ap_unit:  str = "au"
         self._lut_value_label: str = "value"
         self._lut_travel: float = 0.0
+        # Overlay of earlier sessions' force trajectories (DataJoint pipeline)
+        self._ov_settings: dict = load_dj_settings()
+        self._ov_client: "dj_overlay.DJClient | None" = None
+        self._ov_cache: dict = {}            # (subject, session, block) -> BlockData
+        self._ov_blocks: list = []           # BlockData currently overlaid
+        self._ov_artists: list = []
+        self._ov_queue: queue.Queue = queue.Queue()
+        self._ov_pending: int = 0
+        self._ov_picker: "OverlayPicker | None" = None
         self._build_ui()
         self._refresh_mouse_list()
 
@@ -1395,6 +1544,26 @@ class ConfigTab(ttk.Frame):
         ttk.Label(iso_row, text="(comma-separated values)", foreground="gray").pack(side="left", padx=(4, 0))
         self._iso_lines_var.trace_add("write", lambda *_: self._schedule_lut_update())
         self._lut_contour_artists = []
+
+        # Overlay of force trajectories from earlier sessions (DataJoint pipeline)
+        ov_row = ttk.Frame(lut_frame)
+        ov_row.pack(fill="x", padx=4, pady=(0, 0))
+        ttk.Label(ov_row, text="Overlay:").pack(side="left")
+        ttk.Button(ov_row, text="Pick blocks…", command=self._ov_open_picker).pack(side="left", padx=(4, 6))
+        self._ov_mode_var = tk.StringVar(value="trajectories")
+        for text, val in [("Trajectories", "trajectories"), ("Heatmap", "heatmap")]:
+            ttk.Radiobutton(ov_row, text=text, value=val, variable=self._ov_mode_var).pack(side="left")
+        self._ov_last_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(ov_row, text=f"Last {dj_overlay.LAST_WINDOW_S:g} s before reward (hits)",
+                        variable=self._ov_last_var).pack(side="left", padx=(8, 0))
+        self._ov_show_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(ov_row, text="Show", variable=self._ov_show_var).pack(side="left", padx=(8, 0))
+        ttk.Button(ov_row, text="Clear", width=6, command=self._ov_clear).pack(side="left", padx=(6, 0))
+        for v in (self._ov_mode_var, self._ov_last_var, self._ov_show_var):
+            v.trace_add("write", lambda *_: self._schedule_lut_update())
+        self._ov_status_var = tk.StringVar(value="")
+        ttk.Label(lut_frame, textvariable=self._ov_status_var, foreground="gray",
+                  font=("TkDefaultFont", 8)).pack(anchor="w", padx=8)
 
         canvas_frame = ttk.Frame(lut_frame)
         canvas_frame.pack(fill="both", expand=True, padx=4, pady=(0, 4))
@@ -2130,9 +2299,258 @@ class ConfigTab(ttk.Frame):
                 except Exception:
                     pass
 
+            self._draw_overlay(p, lat_disp, ap_disp)
+            self._lut_ax.set_xlim(lat_disp[0], lat_disp[-1])
+            self._lut_ax.set_ylim(ap_disp[-1], ap_disp[0])
             self._lut_canvas.draw_idle()
         except Exception:
             pass
+
+    # ── Overlay of earlier force trajectories (DataJoint) ─────────────────────
+
+    def _ov_get_client(self) -> "dj_overlay.DJClient":
+        path = self._ov_settings.get("dj_config_path") or dj_overlay.default_config_path()
+        if not path or not Path(path).exists():
+            raise RuntimeError("No DataJoint config file set: choose one in 'Pick blocks…'.")
+        if self._ov_client is None or self._ov_client.config_path != path:
+            self._ov_client = dj_overlay.DJClient(path)
+        return self._ov_client
+
+    def _ov_set_config_path(self, path: str) -> None:
+        self._ov_settings["dj_config_path"] = path
+        save_dj_settings(self._ov_settings)
+        self._ov_client = None
+
+    def _ov_run(self, fn, on_done) -> None:
+        """Run fn() in a worker thread; on_done(result, error) is called on the Tk thread."""
+        def work():
+            try:
+                self._ov_queue.put((on_done, fn(), None))
+            except Exception as e:
+                self._ov_queue.put((on_done, None, e))
+        self._ov_pending += 1
+        threading.Thread(target=work, daemon=True).start()
+        if self._ov_pending == 1:
+            self.after(100, self._ov_poll)
+
+    def _ov_poll(self) -> None:
+        while True:
+            try:
+                on_done, res, err = self._ov_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._ov_pending -= 1
+            try:
+                on_done(res, err)
+            except Exception:
+                traceback.print_exc()
+        if self._ov_pending > 0:
+            self.after(100, self._ov_poll)
+
+    def _ov_open_picker(self) -> None:
+        if self._ov_picker is not None and self._ov_picker.winfo_exists():
+            self._ov_picker.lift()
+            return
+        self._ov_picker = OverlayPicker(self, self._mouse_var.get())
+
+    def _ov_list_blocks(self, subject: str, on_done) -> None:
+        try:
+            client = self._ov_get_client()
+        except Exception as e:
+            on_done(None, e)
+            return
+        self._ov_run(lambda: client.list_blocks(subject), on_done)
+
+    def _ov_load(self, subject: str, pairs: list) -> None:
+        """Overlay the given (session, block) pairs of a subject, fetching what is not cached."""
+        keys = [(subject, int(s), int(b)) for s, b in pairs]
+        missing: dict = {}
+        for _, s, b in keys:
+            if (subject, s, b) not in self._ov_cache:
+                missing.setdefault(s, []).append(b)
+
+        def show(fetched=None, err=None):
+            if err is not None:
+                self._ov_status_var.set(f"Overlay: could not load data — {err}")
+                return
+            for bd in fetched or []:
+                self._ov_cache[(subject, bd.session, bd.block)] = bd
+            self._ov_blocks = [self._ov_cache[k] for k in keys if k in self._ov_cache]
+            self._ov_show_var.set(True)
+            self._update_lut_preview()
+
+        if not missing:
+            show()
+            return
+        try:
+            client = self._ov_get_client()
+        except Exception as e:
+            show(err=e)
+            return
+
+        def fetch():
+            return [bd for s, bs in missing.items() for bd in client.fetch_blocks(subject, s, bs)]
+
+        n = sum(len(b) for b in missing.values())
+        self._ov_status_var.set(f"Overlay: loading {n} block(s) of {subject} from DataJoint…")
+        self._ov_run(fetch, show)
+
+    def _ov_clear(self) -> None:
+        self._ov_blocks = []
+        self._update_lut_preview()
+
+    def _ov_action_axes(self) -> tuple:
+        """How the current rig feeds action0 (lateral) and action1 (AP)."""
+        srcs = load_action_sources()
+        try:
+            with open(LOCAL_DIR / "AindBehaviorTelekinesisRig.json", encoding="utf-8") as f:
+                channels = (json.load(f).get("harp_load_cells") or {}).get("calibration", {}).get("channels") or []
+        except Exception:
+            channels = DEFAULT_RIG["lc_channels"]
+        slopes = {int(c["channel"]): float(c.get("slope", 1.0)) for c in channels if c.get("channel") is not None}
+        cal = self._get_calibration()
+        cal_axes = {a["idx"]: a for a in (cal or {}).get("axes", [])}
+        axes = []
+        for key, name in (("action0", "Action 0 (lateral)"), ("action1", "Action 1 (AP)")):
+            spec = srcs[key]
+            if spec.get("source") != "LoadCell":
+                raise ValueError(f"{name} is not fed by a load cell; force traces cannot be placed on it.")
+            ch = int(spec.get("channel", 0))
+            ca = cal_axes.get(ch, {})
+            axes.append(dj_overlay.ActionAxis(
+                channel=ch, slope=slopes.get(ch, 1.0),
+                direction=ca.get("direction") or None, grams_per_raw=ca.get("slope"),
+            ))
+        return tuple(axes)
+
+    def _draw_overlay(self, p: dict, lat_disp, ap_disp) -> None:
+        for a in self._ov_artists:
+            try:
+                a.remove()
+            except Exception:
+                pass
+        self._ov_artists = []
+        if not self._ov_blocks:
+            if self._ov_pending == 0:
+                self._ov_status_var.set("")
+            return
+        if not self._ov_show_var.get():
+            self._ov_status_var.set(f"Overlay hidden ({len(self._ov_blocks)} block(s) loaded).")
+            return
+        try:
+            last = self._ov_last_var.get()
+            heatmap = self._ov_mode_var.get() == "heatmap"
+            lat_ends = (float(lat_disp[0]), float(lat_disp[-1]))
+            ap_ends  = (float(ap_disp[0]),  float(ap_disp[-1]))
+            traces, n_samples, n_out = self._ov_collect(p, lat_ends, ap_ends, last)
+            if heatmap:
+                self._ov_draw_heatmap(traces, lat_ends, ap_ends)
+            else:
+                self._ov_draw_trajectories(traces, lat_ends, ap_ends)
+            what = f"hits, last {dj_overlay.LAST_WINDOW_S:g} s before reward" if last else "response period"
+            labels = ", ".join(f"{bd.subject_id} {bd.label}" for bd in self._ov_blocks)
+            unit = "time in force space" if heatmap else "trajectories; hollow dot = reward beyond LUT edge"
+            pct = 100.0 * n_out / n_samples if n_samples else 0.0
+            self._ov_status_var.set(
+                f"Overlay ({unit}, {what}): {sum(len(t) for t in traces)} trials from {labels}"
+                + (f"  ·  {pct:.0f}% of samples outside the LUT range" if pct >= 0.5 else "")
+            )
+        except Exception as e:
+            for a in self._ov_artists:
+                try:
+                    a.remove()
+                except Exception:
+                    pass
+            self._ov_artists = []
+            self._ov_status_var.set(f"Overlay: {e}")
+
+    def _ov_collect(self, p: dict, lat_ends: tuple, ap_ends: tuple, last: bool):
+        """Per overlaid block, a list of (x, y, dt, outcome) per shown trial in LUT axes
+        coordinates; plus the sample count and how many fall outside the LUT range."""
+        axes = self._ov_action_axes()
+        lat_rng = (p.get("lat_range_min", -2000), p.get("lat_range_max", 2000))
+        ap_rng  = (p.get("ap_range_min", -2000),  p.get("ap_range_max", 2000))
+        traces, n_samples, n_out = [], 0, 0
+        for bd in self._ov_blocks:
+            block_traces = []
+            for seg in bd.trials:
+                m = dj_overlay.select_samples(seg, last)
+                if m is None:
+                    continue
+                a0, a1 = dj_overlay.forces_to_actions(bd, seg, axes)
+                a0, a1 = a0[m], a1[m]
+                n_samples += len(a0)
+                n_out += int(np.count_nonzero((a0 < min(lat_rng)) | (a0 > max(lat_rng))
+                                              | (a1 < min(ap_rng)) | (a1 > max(ap_rng))))
+                t = seg.t_to_end[m]
+                dt = float(np.median(np.diff(t))) if len(t) > 1 else 0.001
+                block_traces.append((dj_overlay.actions_to_plot(a0, lat_rng, lat_ends),
+                                     dj_overlay.actions_to_plot(a1, ap_rng, ap_ends), dt, seg.outcome))
+            traces.append(block_traces)
+        return traces, n_samples, n_out
+
+    def _ov_draw_trajectories(self, traces: list, lat_ends: tuple, ap_ends: tuple) -> None:
+        """One colour per block; a dot where a hit crossed the threshold. Crossings beyond the LUT
+        range (where Bonsai clamps to the edge) are drawn hollow, pinned to the LUT border."""
+        ax = self._lut_ax
+        xlo, xhi = min(lat_ends), max(lat_ends)
+        ylo, yhi = min(ap_ends), max(ap_ends)
+        colors = matplotlib.colormaps["tab10"].colors
+        handles = []
+        for i, (bd, block_traces) in enumerate(zip(self._ov_blocks, traces)):
+            if not block_traces:
+                continue
+            color = colors[i % len(colors)]
+            segs, ends = [], []
+            for x, y, _dt, outcome in block_traces:
+                idx = np.unique(np.r_[0:len(x):10, len(x) - 1])   # ~100 Hz is plenty to draw
+                segs.append(np.column_stack((x[idx], y[idx])))
+                if outcome == "hit":
+                    ends.append((x[-1], y[-1]))
+            alpha = float(np.clip(12.0 / len(segs), 0.15, 0.6))   # fainter when many trials
+            lc = LineCollection(segs, colors=[color], linewidths=0.7, alpha=alpha, zorder=3)
+            ax.add_collection(lc, autolim=False)
+            self._ov_artists.append(lc)
+            if ends:
+                e = np.array(ends)
+                inside = (e[:, 0] >= xlo) & (e[:, 0] <= xhi) & (e[:, 1] >= ylo) & (e[:, 1] <= yhi)
+                if inside.any():
+                    self._ov_artists.append(ax.scatter(e[inside, 0], e[inside, 1], s=14, color=color,
+                                                       edgecolors="white", linewidths=0.5, zorder=4))
+                if (~inside).any():
+                    self._ov_artists.append(ax.scatter(
+                        np.clip(e[~inside, 0], xlo, xhi), np.clip(e[~inside, 1], ylo, yhi), s=22,
+                        facecolors="none", edgecolors=color, linewidths=1.2, zorder=4, clip_on=False))
+            handles.append(Line2D([], [], color=color, lw=1.5,
+                                  label=f"{bd.subject_id} {bd.label} ({bd.session_date})"))
+        if handles:
+            self._ov_artists.append(ax.legend(handles=handles, fontsize=6, loc="upper right", framealpha=0.7))
+
+    def _ov_draw_heatmap(self, traces: list, lat_ends: tuple, ap_ends: tuple) -> None:
+        """Time spent per force bin over all overlaid trials (empty bins transparent)."""
+        flat = [tr for block_traces in traces for tr in block_traces]
+        if not flat:
+            return
+        x = np.concatenate([tr[0] for tr in flat])
+        y = np.concatenate([tr[1] for tr in flat])
+        w = np.concatenate([np.full(len(tr[0]), tr[2]) for tr in flat])
+        xe = np.linspace(min(lat_ends), max(lat_ends), 61)
+        ye = np.linspace(min(ap_ends), max(ap_ends), 61)
+        h, _, _ = np.histogram2d(x, y, bins=[xe, ye], weights=w)
+        h = h.T
+        if h.max() <= 0:
+            return
+        # One colour, opacity = time spent (sqrt-scaled, saturating at the 98th percentile of
+        # occupied bins so the resting spot does not drown the rest): reads on any LUT colormap.
+        top = float(np.percentile(h[h > 0], 98))
+        level = np.sqrt(np.clip(h / top, 0.0, 1.0))
+        rgba = np.zeros(h.shape + (4,))
+        rgba[..., :3] = (1.0, 0.25, 0.1)
+        rgba[..., 3] = 0.85 * level
+        self._ov_artists.append(self._lut_ax.imshow(
+            rgba, origin="lower", extent=[xe[0], xe[-1], ye[0], ye[-1]],
+            aspect="auto", interpolation="nearest", zorder=3,
+        ))
 
     def _update_speed_guide(self, p: dict, display) -> None:
         """Describe the speed map in plain terms: what counts as slow/fast for this
