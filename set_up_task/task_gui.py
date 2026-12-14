@@ -587,6 +587,10 @@ def save_preset(name: str, params: dict):
 
 DJ_SETTINGS_PATH = LOCAL_DIR / "dj_settings.json"
 
+# Trajectory colour per overlaid block: hues outside viridis (no blue/green/yellow/purple),
+# so every block stays visible on the dark and on the bright end of the LUT.
+_OVERLAY_COLORS = ["#000000", "#e41a1c", "#ffffff", "#ff00ff", "#ff7f00", "#8c510a", "#f781bf", "#7f0000"]
+
 
 def load_dj_settings() -> dict:
     try:
@@ -2503,7 +2507,7 @@ class ConfigTab(ttk.Frame):
         ax = self._lut_ax
         xlo, xhi = min(lat_ends), max(lat_ends)
         ylo, yhi = min(ap_ends), max(ap_ends)
-        colors = matplotlib.colormaps["tab10"].colors
+        colors = _OVERLAY_COLORS
         handles = []
         for i, (bd, block_traces) in enumerate(zip(self._ov_blocks, traces)):
             if not block_traces:
@@ -2523,7 +2527,8 @@ class ConfigTab(ttk.Frame):
                 inside = (e[:, 0] >= xlo) & (e[:, 0] <= xhi) & (e[:, 1] >= ylo) & (e[:, 1] <= yhi)
                 if inside.any():
                     self._ov_artists.append(ax.scatter(e[inside, 0], e[inside, 1], s=14, color=color,
-                                                       edgecolors="white", linewidths=0.5, zorder=4))
+                                                       edgecolors="black" if color == "#ffffff" else "white",
+                                                       linewidths=0.5, zorder=4))
                 if (~inside).any():
                     self._ov_artists.append(ax.scatter(
                         np.clip(e[~inside, 0], xlo, xhi), np.clip(e[~inside, 1], ylo, yhi), s=22,
