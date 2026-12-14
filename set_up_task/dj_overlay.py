@@ -26,7 +26,7 @@ SCHEMA_PREFIX = "pipeline_"   # ndnf_pipeline.utils.pipeline_tools.get_schema_na
 _NDNF_GUI_CONFIG = Path(r"C:\Scripts\NDNF-pipeline\GUIs\gui_config.json")
 _FALLBACK_CONFIGS = [Path(r"C:\Secrets\dj_local_conf.json")]
 
-LAST_WINDOW_S = 1.0   # "last second before reward" window
+LAST_WINDOW_S = 3.0   # "last seconds before reward" window
 
 
 def default_config_path() -> str | None:
@@ -186,7 +186,8 @@ class DJClient:
 
 def select_samples(seg: TrialSegment, last_second: bool) -> np.ndarray | None:
     """Mask of the samples to show; None if the trial is not shown at all.
-    'Last second' keeps only hits, and only the last second before threshold crossing."""
+    'Last seconds' keeps only hits, and only the last LAST_WINDOW_S before threshold crossing
+    (never before the go cue: segments hold only the response period)."""
     if not last_second:
         return np.ones(len(seg.t_to_end), dtype=bool)
     if seg.outcome != "hit":
