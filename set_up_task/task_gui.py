@@ -975,11 +975,14 @@ class BackupTab(ttk.Frame):
         super().__init__(parent)
         self._daemon: BackupDaemon | None = None
         self._queue: queue.Queue = queue.Queue()
-        self._auto_var = tk.BooleanVar(value=False)
+        self._auto_var = tk.BooleanVar(value=True)   # auto-backup on by default
         self._interval_var = tk.IntVar(value=5)
         self._delete_var = tk.BooleanVar(value=True)
         self._build_ui()
         self._poll()
+        if self._auto_var.get():
+            # start the daemon (and enable the delete option) as if the box had been ticked
+            self.after(1000, self._on_auto_toggle)
 
     def _read_rig(self):
         rig_path = LOCAL_DIR / "AindBehaviorTelekinesisRig.json"
