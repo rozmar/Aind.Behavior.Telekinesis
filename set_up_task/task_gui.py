@@ -170,6 +170,7 @@ DEFAULT_PARAMS: dict = {
     "lat_range_max":  2000.0,
     "ap_range_min":  -2000.0,
     "ap_range_max":   2000.0,
+    "lut_bins":       100,      # LUT image pixels per side (preview + TIFF sent to Bonsai)
     # Camera parameters — per mouse
     # Mouse position on rig — per mouse, not in LUT presets
     "x_position":       0.0,
@@ -396,7 +397,26 @@ def lut_values(params: dict, lat_vec, ap_vec):
     return matrix + params.get("lut_offset", 0.0)
 
 
-def compute_lut_matrix(params: dict, bin_num: int = 100):
+_LUT_BINS_RANGE = (2, 1001)   # Bonsai needs ≥ 2 rows; past ~1000 the preview slows and the TIFF gets large
+_OV_HEATMAP_BINS  = 60        # overlay heatmap bins per axis (default)
+_OV_BINS_RANGE    = (2, 500)
+_OV_ALPHA         = 0.6       # overlay opacity: heatmap peak, and traces of blocks with ≤ 20 trials
+
+
+def lut_bins_of(params: dict) -> int:
+    """Pixels per side of the LUT image (params["lut_bins"]), clamped to _LUT_BINS_RANGE."""
+    try:
+        n = int(round(float(params.get("lut_bins", DEFAULT_PARAMS["lut_bins"]))))
+    except (TypeError, ValueError):
+        n = DEFAULT_PARAMS["lut_bins"]
+    return min(max(n, _LUT_BINS_RANGE[0]), _LUT_BINS_RANGE[1])
+
+
+def compute_lut_matrix(params: dict):
+    # Bonsai (ParseActionFromLut.cs) maps [min, max] onto pixels [0, N-1] of whatever size the
+    # TIFF is, and the NDNF ingest reads lut.shape, so the resolution is free to change. An odd
+    # count keeps force 0 on a pixel centre, so the rest speed Bonsai samples equals lut_speed_at.
+    bin_num = lut_bins_of(params)
     lat_vec = np.linspace(params.get("lat_range_min", -2000), params.get("lat_range_max", 2000), bin_num)
     ap_vec  = np.linspace(params.get("ap_range_min",  -2000), params.get("ap_range_max",  2000), bin_num)
     return lut_values(params, lat_vec, ap_vec), lat_vec, ap_vec
@@ -588,8 +608,10 @@ def save_preset(name: str, params: dict):
 DJ_SETTINGS_PATH = LOCAL_DIR / "dj_settings.json"
 
 # Trajectory colour per overlaid block: hues outside viridis (no blue/green/yellow/purple),
-# so every block stays visible on the dark and on the bright end of the LUT.
-_OVERLAY_COLORS = ["#000000", "#e41a1c", "#ffffff", "#ff00ff", "#ff7f00", "#8c510a", "#f781bf", "#7f0000"]
+# so every block stays visible on the dark and on the bright end of the LUT. No red either:
+# _POS_CMAP marks the position-mode threshold (value 1) in red.
+_OVERLAY_COLORS = ["#000000", "#ffffff", "#ff00ff", "#ff7f00", "#8c510a", "#f781bf"]
+_OVERLAY_HEATMAP_RGB = mcolors.to_rgb("#ff00ff")   # magenta: outside viridis and not threshold red
 
 
 def load_dj_settings() -> dict:
@@ -1456,7 +1478,18 @@ class ConfigTab(ttk.Frame):
         self._lat_max_var = self._add_spinrow(rg, "Lat max:",  2000, -9999, 9999, 100)
         self._ap_min_var  = self._add_spinrow(rg, "AP min:",  -2000, -9999, 9999, 100)
         self._ap_max_var  = self._add_spinrow(rg, "AP max:",   2000, -9999, 9999, 100)
-        for v in (self._lat_min_var, self._lat_max_var, self._ap_min_var, self._ap_max_var):
+        bins_row = ttk.Frame(rg)
+        bins_row.pack(fill="x", pady=1, padx=4)
+        ttk.Label(bins_row, text="Resolution (px):", width=20, anchor="e").pack(side="left")
+        self._lut_bins_var = tk.IntVar(value=DEFAULT_PARAMS["lut_bins"])
+        ttk.Spinbox(bins_row, from_=_LUT_BINS_RANGE[0], to=_LUT_BINS_RANGE[1], increment=100,
+                    textvariable=self._lut_bins_var, width=9).pack(side="left", padx=(4, 0))
+        ttk.Label(rg, text="Pixels per side of the LUT image sent to Bonsai. "
+                           "Odd values put zero force exactly on a pixel.",
+                  foreground="gray", font=("TkDefaultFont", 7), wraplength=195,
+                  justify="left").pack(fill="x", padx=6, pady=(0, 2))
+        for v in (self._lat_min_var, self._lat_max_var, self._ap_min_var, self._ap_max_var,
+                  self._lut_bins_var):
             v.trace_add("write", lambda *_: self._schedule_lut_update())
 
         # Column 2 – Gaussians
@@ -1560,6 +1593,14 @@ class ConfigTab(ttk.Frame):
         self._ov_mode_var = tk.StringVar(value="trajectories")
         for text, val in [("Trajectories", "trajectories"), ("Heatmap", "heatmap")]:
             ttk.Radiobutton(ov_row, text=text, value=val, variable=self._ov_mode_var).pack(side="left")
+        self._ov_bins_var = tk.IntVar(value=_OV_HEATMAP_BINS)
+        ttk.Spinbox(ov_row, from_=_OV_BINS_RANGE[0], to=_OV_BINS_RANGE[1], increment=10, width=4,
+                    textvariable=self._ov_bins_var).pack(side="left", padx=(2, 0))
+        ttk.Label(ov_row, text="bins").pack(side="left", padx=(2, 0))
+        ttk.Label(ov_row, text="alpha").pack(side="left", padx=(8, 0))
+        self._ov_alpha_var = tk.DoubleVar(value=_OV_ALPHA)
+        ttk.Spinbox(ov_row, from_=0, to=1, increment=0.05, width=5, format="%.2f",
+                    textvariable=self._ov_alpha_var).pack(side="left", padx=(2, 0))
         self._ov_last_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(ov_row, text=f"Last {dj_overlay.LAST_WINDOW_S:g} s before reward (hits)",
                         variable=self._ov_last_var).pack(side="left", padx=(8, 0))
@@ -1569,7 +1610,8 @@ class ConfigTab(ttk.Frame):
         self._ov_show_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(ov_row, text="Show", variable=self._ov_show_var).pack(side="left", padx=(8, 0))
         ttk.Button(ov_row, text="Clear", width=6, command=self._ov_clear).pack(side="left", padx=(6, 0))
-        for v in (self._ov_mode_var, self._ov_last_var, self._ov_filter_var, self._ov_show_var):
+        for v in (self._ov_mode_var, self._ov_bins_var, self._ov_alpha_var, self._ov_last_var,
+                  self._ov_filter_var, self._ov_show_var):
             v.trace_add("write", lambda *_: self._schedule_lut_update())
         self._ov_status_var = tk.StringVar(value="")
         ttk.Label(lut_frame, textvariable=self._ov_status_var, foreground="gray",
@@ -1621,6 +1663,8 @@ class ConfigTab(ttk.Frame):
             self._blocks = deepcopy(preset["blocks"])
             if not self._blocks:
                 return
+            for b in self._blocks:   # presets saved before the resolution setting existed
+                b.setdefault("lut_bins", DEFAULT_PARAMS["lut_bins"])
             self._current_block = 0
             for k in self._BLOCK_KEYS:
                 if k in self._blocks[0]:
@@ -1639,7 +1683,7 @@ class ConfigTab(ttk.Frame):
         "quiescence_duration", "quiescence_threshold",
         "is_operant", "instantaneous_mode", "motor_feedback",
         "lut_offset", "lut_scale", "lut_max_pullback",
-        "lat_range_min", "lat_range_max", "ap_range_min", "ap_range_max",
+        "lat_range_min", "lat_range_max", "ap_range_min", "ap_range_max", "lut_bins",
         "lut_gaussians", "lut_steps",
     }
 
@@ -1653,7 +1697,7 @@ class ConfigTab(ttk.Frame):
         "quiescence_duration", "quiescence_threshold",
         "is_operant", "instantaneous_mode", "motor_feedback",
         "lut_offset", "lut_scale", "lut_max_pullback",
-        "lat_range_min", "lat_range_max", "ap_range_min", "ap_range_max",
+        "lat_range_min", "lat_range_max", "ap_range_min", "ap_range_max", "lut_bins",
         "lut_gaussians", "lut_steps",
     }
 
@@ -1828,6 +1872,8 @@ class ConfigTab(ttk.Frame):
             self._blocks = deepcopy(raw["blocks"])
             if not self._blocks:
                 self._blocks = [deepcopy({k: DEFAULT_PARAMS[k] for k in self._BLOCK_KEYS if k in DEFAULT_PARAMS})]
+            for b in self._blocks:   # profiles saved before the resolution setting existed
+                b.setdefault("lut_bins", DEFAULT_PARAMS["lut_bins"])
             self._current_block = 0
             self._params = deepcopy(DEFAULT_PARAMS)
             for k, v in raw.items():
@@ -1847,6 +1893,7 @@ class ConfigTab(ttk.Frame):
                     self._params[k] = v
             block0 = {k: deepcopy(self._params[k]) for k in self._BLOCK_KEYS if k in self._params}
             block0.setdefault("trial_number", DEFAULT_PARAMS.get("trial_number", 100))
+            block0.setdefault("lut_bins", DEFAULT_PARAMS["lut_bins"])
             self._blocks = [block0]
             self._current_block = 0
         self._refresh_block_selector()
@@ -1894,6 +1941,7 @@ class ConfigTab(ttk.Frame):
             self._lat_max_var.set(self._params.get("lat_range_max",  2000))
             self._ap_min_var.set(self._params.get("ap_range_min",  -2000))
             self._ap_max_var.set(self._params.get("ap_range_max",   2000))
+            self._lut_bins_var.set(lut_bins_of(self._params))
             pullback = self._params.get("lut_max_pullback")
             self._pullback_en_var.set(pullback is not None)
             self._pullback_var.set(pullback if pullback is not None else 0.5)
@@ -2180,6 +2228,7 @@ class ConfigTab(ttk.Frame):
                 ("_lut_offset_var", "lut_offset"), ("_lut_scale_var", "lut_scale"),
                 ("_lat_min_var", "lat_range_min"), ("_lat_max_var", "lat_range_max"),
                 ("_ap_min_var", "ap_range_min"), ("_ap_max_var", "ap_range_max"),
+                ("_lut_bins_var", "lut_bins"),
             ]:
                 try:
                     blk[key] = getattr(self, attr).get()
@@ -2501,6 +2550,13 @@ class ConfigTab(ttk.Frame):
             traces.append(block_traces)
         return traces, n_samples, n_out
 
+    def _ov_alpha(self) -> float:
+        """Overlay opacity from the alpha box, clamped to [0, 1]; default while empty or mid-edit."""
+        try:
+            return float(np.clip(self._ov_alpha_var.get(), 0.0, 1.0))
+        except (tk.TclError, ValueError):
+            return _OV_ALPHA
+
     def _ov_draw_trajectories(self, traces: list, lat_ends: tuple, ap_ends: tuple) -> None:
         """One colour per block; a dot where a hit crossed the threshold. Crossings beyond the LUT
         range (where Bonsai clamps to the edge) are drawn hollow, pinned to the LUT border."""
@@ -2509,6 +2565,7 @@ class ConfigTab(ttk.Frame):
         ylo, yhi = min(ap_ends), max(ap_ends)
         colors = _OVERLAY_COLORS
         handles = []
+        alpha_max = self._ov_alpha()
         for i, (bd, block_traces) in enumerate(zip(self._ov_blocks, traces)):
             if not block_traces:
                 continue
@@ -2518,7 +2575,8 @@ class ConfigTab(ttk.Frame):
                 segs.append(np.column_stack((x, y)))
                 if outcome == "hit":
                     ends.append((x[-1], y[-1]))
-            alpha = float(np.clip(12.0 / len(segs), 0.15, 0.6))   # fainter when many trials
+            # Fainter when many trials: full alpha up to 20 traces, down to a quarter of it from 80
+            alpha = alpha_max * float(np.clip(20.0 / len(segs), 0.25, 1.0))
             lc = LineCollection(segs, colors=[color], linewidths=0.7, alpha=alpha, zorder=3)
             ax.add_collection(lc, autolim=False)
             self._ov_artists.append(lc)
@@ -2546,8 +2604,13 @@ class ConfigTab(ttk.Frame):
         x = np.concatenate([tr[0] for tr in flat])
         y = np.concatenate([tr[1] for tr in flat])
         w = np.concatenate([np.full(len(tr[0]), tr[2]) for tr in flat])
-        xe = np.linspace(min(lat_ends), max(lat_ends), 61)
-        ye = np.linspace(min(ap_ends), max(ap_ends), 61)
+        try:
+            n = int(self._ov_bins_var.get())
+        except (tk.TclError, ValueError):   # box empty or mid-edit
+            n = _OV_HEATMAP_BINS
+        n = min(max(n, _OV_BINS_RANGE[0]), _OV_BINS_RANGE[1])
+        xe = np.linspace(min(lat_ends), max(lat_ends), n + 1)
+        ye = np.linspace(min(ap_ends), max(ap_ends), n + 1)
         h, _, _ = np.histogram2d(x, y, bins=[xe, ye], weights=w)
         h = h.T
         if h.max() <= 0:
@@ -2557,8 +2620,8 @@ class ConfigTab(ttk.Frame):
         top = float(np.percentile(h[h > 0], 98))
         level = np.sqrt(np.clip(h / top, 0.0, 1.0))
         rgba = np.zeros(h.shape + (4,))
-        rgba[..., :3] = (1.0, 0.25, 0.1)
-        rgba[..., 3] = 0.85 * level
+        rgba[..., :3] = _OVERLAY_HEATMAP_RGB
+        rgba[..., 3] = self._ov_alpha() * level
         self._ov_artists.append(self._lut_ax.imshow(
             rgba, origin="lower", extent=[xe[0], xe[-1], ye[0], ye[-1]],
             aspect="auto", interpolation="nearest", zorder=3,
@@ -2615,6 +2678,7 @@ class ConfigTab(ttk.Frame):
             ("_lat_max_var",     "lat_range_max"),
             ("_ap_min_var",      "ap_range_min"),
             ("_ap_max_var",      "ap_range_max"),
+            ("_lut_bins_var",    "lut_bins"),
         ]:
             try:
                 p[key] = getattr(self, attr).get()
@@ -2673,6 +2737,7 @@ class ConfigTab(ttk.Frame):
         ("lat_range_max",        "Lat max"),
         ("ap_range_min",         "AP min"),
         ("ap_range_max",         "AP max"),
+        ("lut_bins",             "LUT resolution (px)"),
     ]
 
     def _show_block_summary(self, session_folder: str = ""):
